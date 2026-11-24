@@ -1,0 +1,46 @@
+:root {
+  font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  line-height: 1.55;
+  color: #192840;
+  background: #f2f5fa;
+  font-synthesis: none;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(100% - 2rem, 47rem); margin: 3.75rem auto; }
+header { border-top: 4px solid #2754b7; padding-top: 1.25rem; margin-bottom: 1.5rem; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: clamp(1.85rem, 6vw, 2.65rem); line-height: 1.2; }
+header p { color: #45556e; margin-top: 0.65rem; }
+form, .result { border: 1px solid #d3ddec; background: white; border-radius: 0.85rem; padding: 1.25rem; }
+label { display: block; font-weight: 650; margin-bottom: 0.55rem; }
+textarea { display: block; resize: vertical; min-height: 6.25rem; width: 100%; font: inherit; color: inherit; background: #fbfcff; border: 1px solid #aebdd5; border-radius: 0.5rem; padding: 0.7rem 0.85rem; }
+:focus-visible { outline: 3px solid #2b60d4; outline-offset: 3px; }
+.form-actions { display: flex; align-items: center; gap: 0.85rem; margin-top: 0.9rem; color: #45556e; }
+button { font: inherit; cursor: pointer; }
+.ask-button { border: 0; border-radius: 0.5rem; padding: 0.55rem 1.3rem; color: white; background: #2453b7; font-weight: 650; }
+.ask-button:hover { background: #173d91; }
+button:disabled { opacity: 0.62; cursor: default; }
+textarea:disabled { cursor: wait; }
+.examples { margin: 1.4rem 0; }
+.examples h2 { font-size: 1rem; margin-bottom: 0.55rem; }
+.examples div { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.examples button { border: 1px solid #cad6e9; border-radius: 0.45rem; padding: 0.45rem 0.65rem; color: #243e70; background: #f9fbff; text-align: left; }
+.examples button:hover { background: #e6eeff; }
+.result-heading { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.7rem; }
+.result h2 { font-size: 1.25rem; }
+.status { border-radius: 0.4rem; padding: 0.15rem 0.45rem; background: #e9f6ef; color: #225c42; font-size: 0.875rem; }
+.partial, .insufficient_evidence { background: #fff3db; color: #744706; }
+.answer { white-space: pre-line; line-height: 1.75; }
+.sources { border-top: 1px solid #dae2ef; margin-top: 1rem; padding-top: 0.8rem; }
+.sources h3 { font-size: 1rem; margin-bottom: 0.35rem; }
+details { color: #24498a; padding-block: 0.25rem; }
+summary { cursor: pointer; }
+blockquote { margin: 0.55rem 0 0.3rem 0.5rem; padding-left: 0.75rem; border-left: 3px solid #b2c6e9; color: #364965; }
+.error { border: 1px solid #e8a5a9; background: #fff3f3; color: #8b2831; padding: 0.75rem; border-radius: 0.5rem; }
+
+@media (max-width: 560px) {
+  main { margin-block: 1.5rem; }
+  form, .result { padding: 1rem; }
+}

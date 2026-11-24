@@ -1,0 +1,54 @@
+name: Build interview QA image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ccr.ccs.tencentyun.com
+  IMAGE: ccr.ccs.tencentyun.com/personal-devops/devops-demo
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build image
+        run: docker build --pull --platform linux/amd64 --tag "$IMAGE:$GITHUB_SHA" .
+
+      - name: Check health endpoint, frontend and API
+        run: |
+          set -euo pipefail
+          docker run -d --name interview-qa-smoke -p 127.0.0.1:8080:8000 "$IMAGE:$GITHUB_SHA"
+          trap 'docker rm -f interview-qa-smoke >/dev/null' EXIT
+          if ! curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health; then
+            docker logs interview-qa-smoke
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:8080/ | grep -F 'id="root"'
+          curl -fsS http://127.0.0.1:8080/api/ask \
+            -H 'Content-Type: application/json' \
+            -d '{"question":"qzxqznoevidence"}' | grep -F '"status":"insufficient_evidence"'
+
+      - name: Publish to Tencent TCR
+        if: github.ref == 'refs/heads/main'
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TCR_USERNAME" || -z "$TCR_PASSWORD" ]]; then
+            echo '::notice::Set both TCR_USERNAME and TCR_PASSWORD to enable image publication.'
+            echo 'Image built and tested. TCR publication was skipped because credentials are missing.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf '%s' "$TCR_PASSWORD" | docker login "$REGISTRY" --username "$TCR_USERNAME" --password-stdin
+          trap 'docker logout "$REGISTRY" >/dev/null' EXIT
+          docker push "$IMAGE:$GITHUB_SHA"
+          printf 'Published `%s:%s`\n' "$IMAGE" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

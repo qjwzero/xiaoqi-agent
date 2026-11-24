@@ -1,0 +1,10 @@
+services:
+  interview-qa:
+    image: ccr.ccs.tencentyun.com/personal-devops/devops-demo:${IMAGE_TAG:?Set IMAGE_TAG to a published commit SHA}
+    ports:
+      - "127.0.0.1:8080:8000"
+    environment:
+      AGENT_API_KEY: ${AGENT_API_KEY:?Set AGENT_API_KEY}
+      AGENT_BASE_URL: ${AGENT_BASE_URL:?Set AGENT_BASE_URL}
+      AGENT_MODEL: ${AGENT_MODEL:?Set AGENT_MODEL}
+    restart: unless-stopped

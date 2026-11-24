@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from app.config import Settings
@@ -132,6 +133,10 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
 
     app = FastAPI(title="Interview QA Preview", lifespan=lifespan)
 
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     @app.post("/api/ask")
     async def ask(payload: AskRequest, request: Request) -> dict:
         candidates = index.search(payload.question)
@@ -161,6 +166,10 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         if any(item not in by_id for item in ids) or not valid_shape:
             raise HTTPException(502, "模型选出的证据无法核对，请重试。")
         return answer(selection.status, [by_id[item] for item in ids], selection.missing)
+
+    static_dir = SOURCE_DIR.parent / "static"
+    if static_dir.is_dir():
+        app.mount("/", StaticFiles(directory=static_dir, html=True), name="frontend")
 
     return app
 

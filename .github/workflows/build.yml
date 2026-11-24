@@ -27,7 +27,7 @@ jobs:
           set -euo pipefail
           docker run -d --name interview-qa-smoke -p 127.0.0.1:8080:8000 "$IMAGE:$GITHUB_SHA"
           trap 'docker rm -f interview-qa-smoke >/dev/null' EXIT
-          if ! curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health; then
+          if ! curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:8080/health; then
             docker logs interview-qa-smoke
             exit 1
           fi

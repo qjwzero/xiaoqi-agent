@@ -19,13 +19,19 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Set image tag from Beijing build time
+        run: |
+          set -euo pipefail
+          IMAGE_TAG=$(TZ=Asia/Shanghai date '+%Y%m%d-%H%M%S')
+          printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> "$GITHUB_ENV"
+
       - name: Build image
-        run: docker build --pull --platform linux/amd64 --tag "$IMAGE:$GITHUB_SHA" .
+        run: docker build --pull --platform linux/amd64 --tag "$IMAGE:$IMAGE_TAG" .
 
       - name: Check health endpoint, frontend and API
         run: |
           set -euo pipefail
-          docker run -d --name interview-qa-smoke -p 127.0.0.1:8080:8000 "$IMAGE:$GITHUB_SHA"
+          docker run -d --name interview-qa-smoke -p 127.0.0.1:8080:8000 "$IMAGE:$IMAGE_TAG"
           trap 'docker rm -f interview-qa-smoke >/dev/null' EXIT
           if ! curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:8080/health; then
             docker logs interview-qa-smoke
@@ -50,5 +56,5 @@ jobs:
           fi
           printf '%s' "$TCR_PASSWORD" | docker login "$REGISTRY" --username "$TCR_USERNAME" --password-stdin
           trap 'docker logout "$REGISTRY" >/dev/null' EXIT
-          docker push "$IMAGE:$GITHUB_SHA"
-          printf 'Published `%s:%s`\n' "$IMAGE" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          docker push "$IMAGE:$IMAGE_TAG"
+          printf 'Published `%s:%s`\n' "$IMAGE" "$IMAGE_TAG" >> "$GITHUB_STEP_SUMMARY"

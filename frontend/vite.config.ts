@@ -7,6 +7,6 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5174,
     strictPort: true,
-    proxy: { '/api': 'http://127.0.0.1:8001' },
+    proxy: { '/api': process.env.INTERVIEW_API_URL || 'http://127.0.0.1:8001' },
   },
 })

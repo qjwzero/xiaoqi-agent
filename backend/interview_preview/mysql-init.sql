@@ -1,0 +1,11 @@
+CREATE DATABASE IF NOT EXISTS website
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+USE website;
+
+CREATE TABLE IF NOT EXISTS evidence_chunks (
+  id VARCHAR(255) COLLATE utf8mb4_bin PRIMARY KEY,
+  title TEXT NOT NULL,
+  section TEXT NOT NULL,
+  excerpt LONGTEXT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

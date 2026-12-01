@@ -2,7 +2,7 @@ name: Build interview QA image
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   workflow_dispatch:
 
 permissions:
@@ -23,6 +23,9 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_TAG=$(TZ=Asia/Shanghai date '+%Y%m%d-%H%M%S')
+          if [[ "$GITHUB_REF" == 'refs/heads/develop' ]]; then
+            IMAGE_TAG="develop-${IMAGE_TAG}-${GITHUB_SHA:0:7}"
+          fi
           printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> "$GITHUB_ENV"
 
       - name: Build image
@@ -38,12 +41,12 @@ jobs:
             exit 1
           fi
           curl -fsS http://127.0.0.1:8080/ | grep -F 'id="root"'
-          curl -fsS http://127.0.0.1:8080/api/ask \
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/ask \
             -H 'Content-Type: application/json' \
-            -d '{"question":"qzxqznoevidence"}' | grep -F '"status":"insufficient_evidence"'
+            -d '{"question":"qzxqznoevidence"}')" = 401
 
       - name: Publish to Tencent TCR
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
         env:
           TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
           TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}

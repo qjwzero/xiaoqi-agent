@@ -5,7 +5,7 @@ export type Access = {
   must_change_password: boolean
 }
 
-export type Source = { id?: string; document_id?: string; title: string; section: string; excerpt: string }
+export type Source = { id?: string; document_id?: string; title: string; section: string; excerpt: string; image_id?: string }
 export type AnswerStatus = 'answered' | 'partial' | 'insufficient_evidence' | 'clarify'
 export type Answer = { status: AnswerStatus; answer: string; sources: Source[] }
 

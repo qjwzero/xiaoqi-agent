@@ -28,7 +28,7 @@ class Database:
     def transaction(self):
         with pymysql.connect(
             host=self.host, port=self.port, database=self.name, user=self.user, password=self.password,
-            charset="utf8mb4", cursorclass=DictCursor, connect_timeout=5, read_timeout=10,
+            charset="utf8mb4", binary_prefix=True, cursorclass=DictCursor, connect_timeout=5, read_timeout=10,
             write_timeout=10, init_command="SET time_zone = '+00:00'", **self.tls,
         ) as conn, conn.cursor() as cur:
             yield cur
@@ -37,7 +37,7 @@ class Database:
     def ready(self) -> bool:
         try:
             with self.transaction() as cur:
-                cur.execute("SELECT version FROM schema_migrations WHERE version = 6")
+                cur.execute("SELECT version FROM schema_migrations WHERE version = 11")
                 return cur.fetchone() is not None
         except pymysql.MySQLError as error:
             if error.args[0] in (1142, 1146):

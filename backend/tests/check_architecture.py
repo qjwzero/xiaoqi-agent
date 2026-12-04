@@ -1,10 +1,13 @@
 """Exercise the app against a disposable MySQL schema and a stub DeepSeek API."""
 
+import base64
 import io
 import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
@@ -15,11 +18,25 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from interview_preview.auth import AUTH_COOKIE
+from interview_preview.conversations import recent_context
 from interview_preview.database import Database
+from interview_preview.document_images import extract_images
 from interview_preview.guest import GUEST_COOKIE
+from interview_preview.library import MAX_MARKDOWN_BYTES
 from interview_preview.main import create_app
 from interview_preview.migrate import migrate
 from interview_preview.retrieval import load_samples
+
+
+OOP_QUESTION = "什么是封装继承多态"
+OOP_DEFINITIONS = {
+    "封装": "封装将对象的状态和操作组合起来，并限制对内部状态的访问。",
+    "继承": "继承允许子类复用父类的行为。",
+    "多态": "多态允许通过父类引用调用子类已重写的实例方法。",
+}
+TEST_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWacAAAAASUVORK5CYII="
+)
 
 
 def checked(response, status=200):
@@ -37,32 +54,77 @@ def provider_mock():
         assert request.url.path == "/chat/completions"
         assert config["response_format"] == {"type": "json_object"}
         system, user = config["messages"]
-        data = json.loads(user["content"])
-        question = data["question"]
-        if "准备 BM25" in system["content"]:
+        picture = user["content"] if isinstance(user["content"], list) else None
+        data = {} if picture else json.loads(user["content"])
+        question = data.get("question")
+        if picture:
+            assert "只根据图片" in system["content"]
+            assert len(picture) == 2 and picture[1]["type"] == "image_url"
+            encoded = picture[1]["image_url"]["url"].split(",", 1)[1]
+            assert base64.b64decode(encoded) == TEST_PNG
+            data = {"title": "缓存流程图", "description": "visionproof = 987654。请求先查 Redis，再查 MySQL。"}
+        elif "准备 BM25" in system["content"]:
             intent_count[question] = intent_count.get(question, 0) + 1
             if question == "retrytest" and intent_count[question] == 1:
+                assert data["recent_messages"][-1] == {
+                    "role": "assistant", "content": "你指的是哪个项目、技术点或上一轮的哪部分？请补充一下。",
+                }
                 return httpx.Response(503, json={"error": {"message": "test"}})
             followup = question == "调高会怎样？"
             if followup:
-                assert any("负载因子" in item["content"] for item in data["recent_messages"])
+                user_message, assistant_message = data["recent_messages"]
+                assert user_message == {"role": "user", "content": "HashMap 的默认负载因子是多少？"}
+                assert assistant_message["role"] == "assistant"
+                assert assistant_message["content"].startswith("## 回答\n\n")
+                assert "0.75" in assistant_message["content"]
             data = {
                 "intent": "clarify" if question == "哪一个？" else "technical",
                 "query": "HashMap 负载因子 扩容 冲突" if followup else question,
+                "aspects": list(OOP_DEFINITIONS) if question == OOP_QUESTION else [],
                 "keywords": ["load factor"] if followup else [],
                 "alternatives": ["quartzprobe"] if question == "opaqueprobe" else [],
             }
+        elif "撰写一份" in system["content"]:
+            assert data["covered_aspects"] and data["evidence"]
+            assert "recent_messages" not in data
+            uncited_image = question.startswith("uncitedimageprobe")
+            if uncited_image:
+                assert any(item.get("image_id") for item in data["evidence"])
+                assert any(not item.get("image_id") for item in data["evidence"])
+            if question == OOP_QUESTION:
+                names = [item["aspect"] for item in data["covered_aspects"]]
+                assert set(names).isdisjoint(data["missing_aspects"])
+                rows = "\n".join(f"| **{name}** | {OOP_DEFINITIONS[name]} |" for name in names)
+                markdown = f"## 面向对象的特性\n\n| 特性 | 含义 |\n| --- | --- |\n{rows}"
+                if "多态" in names:
+                    assert any("Fu fu = new Zi();" in item["excerpt"] for item in data["evidence"])
+                    markdown += "\n\n```java\nFu fu = new Zi();\n```"
+            else:
+                markdown = "## 回答\n\n" + "\n\n".join(item["excerpt"] for item in data["evidence"])
+            data = {
+                "markdown": markdown,
+                "evidence_ids": ["unverified-id"] if question == "invalidcitationprobe" else [
+                    item["id"] for item in data["evidence"]
+                    if not uncited_image or not item.get("image_id")
+                ],
+            }
         else:
+            assert "逐项检查" in system["content"]
             if question == "guestfailureprobe" and not failed_guest_once:
                 failed_guest_once = True
                 return httpx.Response(503, json={"error": {"message": "guest test failure"}})
-            target = "0.75" if "多少" in question else "负载因子" if "HashMap" in question else "987654"
-            evidence = next((row for row in data["evidence"] if target in row["excerpt"]), None)
-            data = {
-                "status": "answered" if evidence else "insufficient_evidence",
-                "evidence_ids": [evidence["id"]] if evidence else [],
-                "missing": [],
-            }
+            if question == OOP_QUESTION:
+                aspects = OOP_DEFINITIONS.items()
+            else:
+                target = "0.75" if "多少" in question else "负载因子" if "HashMap" in question else "987654"
+                if question.startswith("visionproof"):
+                    target = "先查 Redis"
+                aspects = [("问题所需内容", target)]
+            limit = 2 if question.startswith("uncitedimageprobe") else 1
+            data = {"aspects": [
+                {"aspect": name, "evidence_ids": [item["id"] for item in data["evidence"] if target in item["excerpt"]][:limit]}
+                for name, target in aspects
+            ]}
         return httpx.Response(200, json={
             "id": "test-completion", "model": "deepseek-flash", "object": "chat.completion", "created": 1,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(data)}, "finish_reason": "stop"}],
@@ -72,7 +134,7 @@ def provider_mock():
 
 def wait_document(client, folder, document, expected):
     for _ in range(25):
-        rows = checked(client.get("/api/documents", params={"folder_id": folder}))
+        rows = checked(client.get("/api/documents", params={"folder_id": folder} if folder else None))
         found = next(row for row in rows if row["id"] == document)
         if found["status"] == expected:
             return found
@@ -137,13 +199,28 @@ def check_publication(client):
     checked(client.patch(f"/api/folders/{child}", json={"parent_id": public_folder}))
     assert found("replacementnotebeta")
 
+    uploaded_original = b"# Inherited\n\ninheritedexample = 987654"
     incoming = checked(client.post("/api/documents", data={"folder_id": child}, files={
-        "file": ("inherited.md", b"# Inherited\n\ninheritedexample = 987654"),
+        "file": ("inherited.md", uploaded_original),
     }), 202)["id"]
-    wait_document(client, child, incoming, "ready")
-    assert found("inheritedexample")
+    assert wait_document(client, child, incoming, "ready")["editable"]
+    incoming_path = f"/api/documents/{incoming}/markdown"
+    uploaded = checked(client.get(incoming_path))
+    assert uploaded["body"].encode() == uploaded_original and uploaded["max_body_bytes"] == MAX_MARKDOWN_BYTES
+    checked(client.put(incoming_path, json={
+        "body": "字" * (MAX_MARKDOWN_BYTES // 3 + 1), "revision": uploaded["revision"],
+    }), 413)
+    upload_edit = {"body": "# Updated upload\n\nediteduploadprobe = 987654", "revision": uploaded["revision"]}
+    saved = checked(client.put(incoming_path, json=upload_edit))
+    assert checked(client.get(incoming_path))["body"] == upload_edit["body"]
+    assert found("inheritedexample") and not found("editeduploadprobe")
+    checked(client.put(incoming_path, json={**upload_edit, "publish": True}), 409)
+    checked(client.put(incoming_path, json={**upload_edit, "revision": saved["revision"], "publish": True}))
+    assert not found("inheritedexample") and found("editeduploadprobe")
+    assert (client.app.state.document_dir / incoming).read_bytes() == uploaded_original
+    assert wait_document(client, child, incoming, "ready")["visibility"] == "inherit"
     checked(client.patch(folder_access, json={"visibility": "private"}))
-    assert not found("inheritedexample") and not found("replacementnotebeta")
+    assert not found("editeduploadprobe") and not found("replacementnotebeta")
     checked(client.patch(folder_access, json={"visibility": "public"}))
     project = checked(client.post("/api/documents/markdown", json={
         "filename": "项目笔记", "folder_id": isolated, "kind": "project", "project_name": "履约服务",
@@ -178,6 +255,7 @@ def check_guest(admin, settings):
         assert checked(visitor.get("/api/guest/quota"))["remaining"] == 3
         success = checked(visitor.post("/api/guest/ask", json=first))
         assert success["answer"]["sources"][0]["document_id"] == source and success["remaining"] == 2
+        assert success["answer"]["answer"].startswith("## 回答")
         assert checked(visitor.post("/api/guest/ask", json=first)) == success
         checked(visitor.post("/api/guest/ask", json={**first, "question": "different"}), 409)
         checked(admin.patch(f"/api/documents/{source}/visibility", json={"visibility": "private"}))
@@ -204,6 +282,216 @@ def check_guest(admin, settings):
         with patch("interview_preview.guest.IP_DAILY_LIMIT", 1):
             checked(reopened.post("/api/guest/ask", json=empty), 429)
         assert checked(reopened.get("/api/guest/quota"))["remaining"] == 3
+
+
+def check_markdown_answers(client, session):
+    def publish_note(name, body):
+        created = checked(client.post("/api/documents/markdown", json={"filename": name}), 201)
+        checked(client.put(f"/api/documents/{created['id']}/markdown", json={
+            "body": body, "revision": 0, "publish": True,
+        }))
+        return created["id"]
+
+    def ask():
+        return checked(client.post(f"/api/sessions/{session}/messages", json={
+            "question": OOP_QUESTION, "turn_id": str(uuid4()),
+        }))
+
+    topics = "\n".join([OOP_DEFINITIONS["继承"], OOP_DEFINITIONS["多态"], "Fu fu = new Zi();"])
+    for number in range(5):
+        publish_note(f"对象笔记-{number}", f"# 封装继承多态\n\n封装\n{topics}")
+    partial = ask()
+    assert partial["result_status"] == "partial"
+    assert "**封装**" not in partial["content"] and partial["content"].endswith("现有资料缺少以下内容：封装。")
+    assert "| 特性 | 含义 |" in partial["content"] and "```java\nFu fu = new Zi();\n```" in partial["content"]
+    assert partial["content"] == checked(client.get(f"/api/sessions/{session}/messages"))["items"][-1]["content"]
+    single_turn = checked(client.post("/api/ask", json={"question": OOP_QUESTION}))
+    assert single_turn["status"] == "partial" and single_turn["answer"] == partial["content"]
+
+    definition = publish_note("封装定义", f"# 封装\n\n{OOP_DEFINITIONS['封装']}")
+    index = client.app.state.library_index.current()
+    assert all(item.document_id != definition for item in index.search(OOP_QUESTION, "technical"))
+    assert any(item.document_id == definition for item in index.search("封装", "technical"))
+    complete = ask()
+    assert complete["result_status"] == "answered"
+    assert "**封装**" in complete["content"] and "资料缺口" not in complete["content"]
+    assert any(item["document_id"] == definition for item in complete["sources"])
+
+    publish_note("引用校验", "invalidcitationprobe = 987654")
+    checked(client.post("/api/ask", json={"question": "invalidcitationprobe"}), 502)
+
+
+def check_shared_uploads(db, settings, password):
+    async def idle_worker(_store, _directory, stop, _images):
+        await stop.wait()
+
+    markdown = b"\xef\xbb\xbf# Shared note\n\nShared content."
+    word = Document()
+    word.add_paragraph("Shared Word content.")
+    buffer = io.BytesIO()
+    word.save(buffer)
+    files = {"shared.md": markdown, "shared.docx": buffer.getvalue()}
+    uploads = {}
+    with patch.dict(os.environ, {"DOCUMENT_STORAGE_BACKEND": "mysql"}):
+        with patch("interview_preview.library.document_worker", idle_worker):
+            with TestClient(create_app(settings, provider_mock())) as uploader:
+                checked(uploader.post("/api/auth/login", json={"username": "admin", "password": password}))
+                for name, content in files.items():
+                    upload = checked(uploader.post("/api/documents", files={"file": (name, content)}), 202)
+                    uploads[name] = upload["id"]
+        with db.transaction() as cur:
+            for name, document in uploads.items():
+                cur.execute("SELECT content FROM document_original WHERE document_id = %s", (document,))
+                assert cur.fetchone()["content"] == files[name]
+        with TestClient(create_app(settings, provider_mock())) as parser:
+            checked(parser.post("/api/auth/login", json={"username": "admin", "password": password}))
+            for document in uploads.values():
+                wait_document(parser, "", document, "ready")
+            with db.transaction() as cur:
+                cur.execute("SELECT excerpt FROM evidence_chunks WHERE document_id IN %s", (tuple(uploads.values()),))
+                assert {row["excerpt"] for row in cur.fetchall()} == {"Shared content.", "Shared Word content."}
+            word_id = uploads["shared.docx"]
+            checked(parser.delete(f"/api/documents/{word_id}"))
+            with db.transaction() as cur:
+                cur.execute("SELECT document_id FROM document_original WHERE document_id IN %s", (tuple(uploads.values()),))
+                assert {row["document_id"] for row in cur.fetchall()} == {uploads["shared.md"]}
+                cur.execute("SELECT 1 FROM evidence_chunks WHERE document_id = %s", (word_id,))
+                assert not cur.fetchone()
+
+
+def check_image_evidence(db, settings, password):
+    link = "https://cdn.nlark.com/test-flow.png"
+    markup = f'<img src="{link}" width="300">\n\n# 缓存\n\n![测试图]({link})'
+    example = f'`![代码示例]({link})`'
+    assert extract_images(example) == (example, [])
+    assert extract_images(f"```md\n{markup}\n```")[1] == []
+    hits = []
+
+    def mock_cdn(request):
+        assert str(request.url) == link
+        hits.append(str(request.url))
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=TEST_PNG)
+
+    with (
+        patch.dict(os.environ, {"DOCUMENT_STORAGE_BACKEND": "mysql"}),
+        TestClient(create_app(settings, provider_mock(), image_transport=httpx.MockTransport(mock_cdn))) as client,
+    ):
+        checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
+        body = f"{markup}\n\nvisionproof uncitedimageprobe 正文 = 987654。\n\n![其他图](https://example.test/blocked.png)"
+        files = {"file": ("image-test.md", body.encode())}
+        plain = checked(client.post("/api/documents", files={"file": ("plain.md", b"# Plain\n\nText only.")}), 202)["id"]
+        wait_document(client, None, plain, "ready")
+        assert hits == []
+        with db.transaction() as cur:
+            cur.execute("SELECT excerpt FROM evidence_chunks WHERE document_id=%s", (plain,))
+            assert [row["excerpt"] for row in cur.fetchall()] == ["Text only."]
+
+        document = checked(client.post("/api/documents", files=files), 202)["id"]
+        ready = wait_document(client, None, document, "ready")
+        assert hits == [link] and "1 张图片未生成" in ready["error"]
+        checked(client.patch(f"/api/documents/{document}/visibility", json={"visibility": "public"}))
+        session = checked(client.post("/api/sessions"), 201)["id"]
+        # Search for the recognized text, present only in the vision result.
+        result = checked(client.post(f"/api/sessions/{session}/messages", json={
+            "question": "visionproof Redis MySQL", "turn_id": str(uuid4()),
+        }))
+        image_source = next(source for source in result["sources"] if source.get("image_id"))
+        assert image_source["section"] == "缓存流程图" and "先查 Redis" in image_source["excerpt"]
+        image_path = f"/api/evidence-images/{image_source['image_id']}"
+        assert client.get(image_path).content == TEST_PNG
+
+        # Explicitly omit the image from the writer's citations, even though evaluation selected it.
+        ignored = checked(client.post("/api/ask", json={"question": "uncitedimageprobe Redis MySQL"}))
+        assert ignored["sources"] and all("image_id" not in row for row in ignored["sources"])
+
+        checked(client.post("/api/auth/logout"))
+        checked(client.get("/api/guest/quota"))
+        guest = checked(client.post("/api/guest/ask", json={
+            "question": "visionproof Redis MySQL", "request_id": str(uuid4()),
+        }))
+        assert guest["answer"]["sources"][0]["image_id"] == image_source["image_id"]
+        public_image = client.get(image_path)
+        assert public_image.status_code == 200 and public_image.content == TEST_PNG
+        assert public_image.headers["cache-control"] == "no-store"
+        checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
+        checked(client.patch(f"/api/documents/{document}/visibility", json={"visibility": "private"}))
+        checked(client.get(image_path), 404)
+
+        editor = f"/api/documents/{document}/markdown"
+        uploaded = checked(client.get(editor))
+        assert uploaded["body"] == body
+        edited = body.replace("uncitedimageprobe", "editedimageprobe")
+        queued = checked(client.put(editor, json={"body": edited, "revision": uploaded["revision"], "publish": True}))
+        assert queued["queued"]
+        assert not wait_document(client, None, document, "ready")["is_public"]
+        assert hits == [link, link]
+        with db.transaction() as cur:
+            cur.execute("SELECT content FROM document_original WHERE document_id = %s", (document,))
+            assert cur.fetchone()["content"] == body.encode()
+            cur.execute("""
+                SELECT i.id FROM evidence_image i JOIN evidence_chunks e ON i.evidence_id = e.id
+                WHERE e.document_id = %s
+            """, (document,))
+            new_image = cur.fetchone()["id"]
+            assert new_image != image_source["image_id"]
+        checked(client.get(image_path), 404)
+        image_path = f"/api/evidence-images/{new_image}"
+        checked(client.patch(f"/api/documents/{document}/visibility", json={"visibility": "public"}))
+        index = client.app.state.library_index
+        candidates = index.current().search("visionproof")
+        assert any(item.document_id == document for item in candidates)
+        assert any("editedimageprobe" in item.excerpt for item in candidates)
+        assert client.get(image_path).content == TEST_PNG
+        assert checked(client.delete(f"/api/documents/{document}"))["id"] == document
+        assert all(item.document_id != document for item in index.current().search("visionproof"))
+        assert all(item.document_id != document for item in index.visible(candidates))
+        assert checked(client.post("/api/ask", json={"question": "visionproof"}))["status"] == "insufficient_evidence"
+        checked(client.get(image_path), 404)
+        with db.transaction() as cur:
+            for table, key, value in (
+                ("document", "id", document),
+                ("evidence_chunks", "document_id", document),
+                ("document_original", "document_id", document),
+                ("evidence_image", "id", new_image),
+            ):
+                cur.execute(f"SELECT 1 FROM {table} WHERE {key} = %s", (value,))
+                assert not cur.fetchone(), table
+
+
+def check_context_budget(db, settings, password):
+    assert settings.context_input_budget == 629_145
+    with TestClient(create_app(settings, provider_mock())) as client:
+        checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
+        session = checked(client.post("/api/sessions"), 201)["id"]
+        history = []
+        rows = []
+        for i in range(1, 9):
+            turn = str(uuid4())
+            for role, content in (
+                ("user", f"第 {i} 轮的问题"), ("assistant", f"第 {i} 轮回答\n" + "这里是完整的 Markdown 正文。\n" * 42),
+            ):
+                history.append({"role": role, "content": content})
+                rows.append((str(uuid4()), session, turn, len(history), role, content))
+        with db.transaction() as cur:
+            cur.executemany("""
+                INSERT INTO message (id, session_id, turn_id, seq, role, content, status)
+                VALUES (%s, %s, %s, %s, %s, %s, 'complete')
+            """, rows)
+        agent = client.app.state.agent
+        question = "展开你上条回答的第二点"
+        sequence = len(history) + 1
+        assert recent_context(db, session, sequence, question, agent) == history
+        expected = history[-6:]
+        tokens = agent.intent_input_tokens(question, expected)
+        limited = replace(settings, context_window=(tokens * 5 + 2) // 3, max_tokens=1)
+        assert limited.context_input_budget == tokens
+        with (
+            patch.object(agent.model, "settings", limited),
+            patch("interview_preview.conversations.CONTEXT_TURN_PAGE_SIZE", 2),
+        ):
+            assert recent_context(db, session, sequence, question, agent) == expected
+            assert agent.intent_input_tokens(question, history[-8:]) > limited.context_input_budget
+        assert len(checked(client.get(f"/api/sessions/{session}/messages"))["items"]) == len(history)
 
 
 def run():
@@ -241,12 +529,16 @@ def run():
         cur.execute("ALTER TABLE folder DROP COLUMN visibility")
         cur.execute("DROP TABLE guest_question, guest_ip_usage")
         cur.execute("DROP TABLE guest_visitor")
-        cur.execute("DELETE FROM schema_migrations WHERE version IN (3, 4, 5, 6)")
+        cur.execute("DROP TABLE document_original")
+        cur.execute("DROP TABLE evidence_image")
+        cur.execute("ALTER TABLE document DROP COLUMN analyze_images")
+        cur.execute("DELETE FROM schema_migrations WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11)")
+        cur.execute("UPDATE document SET file_type = 'legacy' WHERE file_type = 'md'")
         cur.execute("""
             INSERT INTO document (id, filename, file_type, status) VALUES (%s, 'Old private note', 'md', 'ready')
         """, (old_unpublished,))
-        cur.execute("DELETE FROM role_resource WHERE resource_code IN ('folder:edit', 'folder:delete')")
-        cur.execute("DELETE FROM resource WHERE code IN ('folder:edit', 'folder:delete')")
+        cur.execute("DELETE FROM role_resource WHERE resource_code IN ('folder:edit', 'folder:delete', 'document:delete')")
+        cur.execute("DELETE FROM resource WHERE code IN ('folder:edit', 'folder:delete', 'document:delete')")
         cur.execute("INSERT INTO `role` (id, code, name) VALUES (%s, 'visitor', '访客')", (visitor_role,))
         cur.execute("INSERT INTO role_resource (role_id, resource_code) VALUES (%s, 'chat:use')", (visitor_role,))
         cur.execute("INSERT INTO `session` (id, visitor_key, title) VALUES (%s, %s, '旧会话')",
@@ -260,10 +552,13 @@ def run():
         assert not cur.fetchone()
         cur.execute("SELECT visibility FROM document WHERE id = %s", (old_unpublished,))
         assert cur.fetchone()["visibility"] == "private"
+        cur.execute("SELECT file_type FROM document WHERE id = %s", (legacy["document_id"],))
+        assert cur.fetchone()["file_type"] == "legacy"
     settings = Settings(api_key="fake-test-only")
     registration = {"email": "candidate@example.org", "username": "candidate", "password": password}
 
     with TemporaryDirectory() as storage:
+        os.environ["DOCUMENT_STORAGE_BACKEND"] = "filesystem"
         os.environ["DOCUMENT_STORAGE_DIR"] = storage
         with TestClient(create_app(settings, provider_mock())) as client:
             checked(client.get("/health"))
@@ -288,7 +583,11 @@ def run():
             assert checked(client.get("/api/auth/me"))["must_change_password"]
             checked(client.get("/api/folders"), 403)
             checked(client.post("/api/auth/password", json={"current_password": initial, "new_password": password}))
-            assert {"folder:edit", "folder:delete", "rbac:manage"} <= set(checked(client.get("/api/auth/me"))["resources"])
+            assert {"folder:edit", "folder:delete", "rbac:manage", "document:delete"} <= set(
+                checked(client.get("/api/auth/me"))["resources"]
+            )
+            resources = checked(client.get("/api/admin/resources"))
+            assert next(row["name"] for row in resources if row["code"] == "document:delete") == "删除资料"
             admin = next(row for row in checked(client.get("/api/admin/users")) if row["username"] == "admin")
             checked(client.patch(f"/api/admin/users/{admin['id']}", json={"active": False}), 409)
             other = checked(client.post("/api/admin/users", json={
@@ -335,6 +634,7 @@ def run():
             assert expanded["result_status"] == "answered" and "987654" in expanded["content"]
             public_folder, public_child, isolated, editable = check_publication(client)
             check_guest(client, settings)
+            check_markdown_answers(client, extra_session)
 
             checked(client.post("/api/auth/logout"))
             checked(client.post("/api/sessions"), 401)
@@ -345,6 +645,7 @@ def run():
             checked(client.get("/api/folders"), 403)
             checked(client.get("/api/admin/users"), 403)
             checked(client.get(f"/api/documents/{editable}/markdown"), 403)
+            checked(client.delete(f"/api/documents/{editable}"), 403)
             checked(client.patch(f"/api/folders/{public_folder}/visibility", json={"visibility": "private"}), 403)
             assert checked(client.get("/api/sessions"))["items"] == []
             checked(client.get(f"/api/sessions/{anonymous_session}/messages"), 404)
@@ -436,8 +737,48 @@ def run():
             family = {row["id"]: row for row in checked(restarted.get("/api/folders"))}
             assert folder not in family and family[nested]["parent_id"] == family[same_name]["parent_id"] == parent
             assert wait_document(restarted, parent, markdown, "ready")
+            index = restarted.app.state.library_index
+            checked(restarted.patch(f"/api/documents/{docx}/visibility", json={"visibility": "public"}))
+            word_candidates = index.current().search("123456")
+            assert any(item.document_id == docx for item in word_candidates)
+            word_original = Path(storage) / docx
+            assert word_original.is_file()
+            checked(restarted.delete(f"/api/documents/{docx}"))
+            assert not word_original.exists()
+            assert all(item.document_id != docx for item in index.current().search("123456"))
+            assert all(item.document_id != docx for item in index.visible(word_candidates))
+            original = Path(storage) / markdown
+            assert original.is_file()
+            checked(restarted.delete(f"/api/documents/{markdown}"))
+            assert not original.exists()
+            checked(restarted.delete(f"/api/documents/{markdown}"), 404)
+            assert all(row["id"] not in (markdown, docx) for row in checked(restarted.get(
+                "/api/documents", params={"folder_id": parent},
+            )))
+            checked(restarted.delete(f"/api/documents/{editable}"))
+            checked(restarted.get(f"/api/documents/{editable}/markdown"), 404)
+            with db.transaction() as cur:
+                cur.execute("SELECT 1 FROM evidence_chunks WHERE document_id IN %s", ((markdown, editable, docx),))
+                assert not cur.fetchone()
+            root_docs = checked(restarted.get("/api/documents"))
+            sample_titles = {sample.title for sample in load_samples()}
+            samples = [row for row in root_docs if row["filename"] in sample_titles]
+            assert {row["filename"] for row in samples if row["file_type"] == "md"} == sample_titles
+            sample_id = samples[0]["id"]
+            legacy_id = legacy["document_id"]
+            assert any(item.document_id == legacy_id for item in index.current().search("Archived note"))
+            checked(restarted.delete(f"/api/documents/{sample_id}"))
+            checked(restarted.delete(f"/api/documents/{legacy_id}"))
+            assert all(item.document_id != legacy_id for item in index.current().search("Archived note"))
+            with db.transaction() as cur:
+                cur.execute("SELECT 1 FROM evidence_chunks WHERE document_id IN %s", ((sample_id, legacy_id),))
+                assert not cur.fetchone()
 
-    print("MySQL migration, guest quotas, RBAC, private conversations, visibility, Markdown drafts, and LangGraph passed.")
+        check_shared_uploads(db, settings, password)
+        check_image_evidence(db, settings, password)
+        check_context_budget(db, settings, password)
+
+    print("MySQL migration, uploads, document deletion, cited images, guest quotas, RBAC, conversations, visibility, and LangGraph passed.")
 
 
 if __name__ == "__main__":

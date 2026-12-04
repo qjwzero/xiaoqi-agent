@@ -46,6 +46,16 @@ export function makeTurnId() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
+function CitationImage({ imageId, description }: { imageId: string; description: string }) {
+  const [unavailable, setUnavailable] = useState(false)
+  const url = `/api/evidence-images/${encodeURIComponent(imageId)}`
+  if (unavailable) return <p className="chat-image-unavailable">图片当前不可用。</p>
+  return <a className="chat-source-image" href={url} target="_blank" rel="noopener noreferrer">
+    <img src={url} alt={description} loading="lazy" onError={() => setUnavailable(true)}/>
+    <span>查看原图</span>
+  </a>
+}
+
 export function AnswerBlock({ response }: { response: Answer }) {
   return <>
     {response.status !== 'answered' && <span className={`chat-answer-status ${response.status}`}>
@@ -65,6 +75,8 @@ export function AnswerBlock({ response }: { response: Answer }) {
           {response.sources.map((source, index) => <details key={source.id ?? index}>
             <summary>{source.title}{source.section && ` · ${source.section}`}</summary>
             <blockquote>{source.excerpt}</blockquote>
+            {source.image_id && <CitationImage key={source.image_id} imageId={source.image_id}
+              description={source.section || source.title}/>}
           </details>)}
         </div>
       </details>

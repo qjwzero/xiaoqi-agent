@@ -3,7 +3,15 @@ import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { api, errorText, json } from './api'
 
-type EditableDocument = { id: string; filename: string; body: string; revision: number }
+type EditableDocument = {
+  id: string
+  filename: string
+  body: string
+  revision: number
+  uploaded: boolean
+  max_body_bytes: number
+  queued?: boolean
+}
 
 export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onClose }: {
   documentId: string | null
@@ -23,7 +31,7 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const dirty = !!doc && body !== doc.body
-  const canSave = new TextEncoder().encode(body).length <= 1024 * 1024
+  const canSave = !!doc && new TextEncoder().encode(body).length <= doc.max_body_bytes
 
   useEffect(() => { dialog.current?.showModal() }, [])
 
@@ -73,7 +81,8 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
       }))
       setDoc(item)
       setBody(item.body)
-      setNotice(publish ? '已发布，可在问答中检索。' : '草稿已保存。')
+      if (item.queued) setNotice('已提交发布，正在解析正文和图片。')
+      else setNotice(publish ? '已发布。' : '草稿已保存。')
       onChange()
     } catch (error) { setError(errorText(error)) } finally { setPending(false) }
   }
@@ -104,15 +113,17 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
           <section aria-label="预览">
             <h3>预览</h3>
             <div className="chat-markdown markdown-editor-preview">
-              <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={['img']}
+              {canSave ? <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={['img']}
                 components={{ a: props => <a href={props.href} target="_blank" rel="noopener noreferrer">{props.children}</a> }}>
                 {body}
-              </Markdown>
+              </Markdown> : <p className="muted">缩短正文后可预览。</p>}
             </div>
           </section>
         </div>
-        {!canSave && <p className="error" role="alert">Markdown 正文最多 1 MB。</p>}
-        {canPublish && <p className="muted">发布后，已登录用户可在问答中检索此版本。</p>}
+        {!canSave && <p className="error" role="alert">Markdown 正文最多 {doc.max_body_bytes / 1024 ** 2} MB（UTF-8）。</p>}
+        {canPublish && <p className="muted">{doc.uploaded
+          ? '发布会更新检索片段，沿用文档现有的公开范围。'
+          : '发布后，已登录用户可在问答中检索此版本。'}</p>}
         <div className="row">
           <button type="button" className="secondary" disabled={pending || !canSave} onClick={() => void save(false)}>保存草稿</button>
           {canPublish && <button type="button" className="primary" disabled={pending || !canSave || !body.trim()}

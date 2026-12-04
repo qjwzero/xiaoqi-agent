@@ -153,6 +153,86 @@ def migrate_guest_quota(cur) -> bool:
     return True
 
 
+def migrate_shared_document_storage(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 7")
+    if cur.fetchone():
+        return False
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS document_original (
+          document_id CHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci PRIMARY KEY,
+          content MEDIUMBLOB NOT NULL,
+          FOREIGN KEY (document_id) REFERENCES document(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB
+    """)
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (7)")
+    return True
+
+
+def migrate_document_images(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 8")
+    if cur.fetchone():
+        return False
+    cur.execute("""
+        SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'document' AND COLUMN_NAME = 'analyze_images'
+    """)
+    if not cur.fetchone():
+        cur.execute("ALTER TABLE document ADD COLUMN analyze_images BOOLEAN NOT NULL DEFAULT FALSE")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS evidence_image (
+          id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+          evidence_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL UNIQUE,
+          media_type VARCHAR(16) CHARACTER SET ascii NOT NULL,
+          content MEDIUMBLOB NOT NULL,
+          FOREIGN KEY (evidence_id) REFERENCES evidence_chunks(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB
+    """)
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (8)")
+    return True
+
+
+def migrate_document_delete_permission(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 9")
+    if cur.fetchone():
+        return False
+    cur.execute("""
+        INSERT INTO resource (code, name) VALUES ('document:delete', %s)
+        ON DUPLICATE KEY UPDATE name = resource.name
+    """, (RESOURCES["document:delete"],))
+    cur.execute("""
+        INSERT INTO role_resource (role_id, resource_code)
+        SELECT id, 'document:delete' FROM `role` WHERE code = 'admin'
+        ON DUPLICATE KEY UPDATE resource_code = role_resource.resource_code
+    """)
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (9)")
+    return True
+
+
+def migrate_sample_markdown_types(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 10")
+    if cur.fetchone():
+        return False
+    samples = tuple((sample.id, sample.title) for sample in load_samples())
+    if samples:
+        # Match the seeded evidence IDs and titles so unrelated legacy imports keep their type.
+        cur.execute("""
+            UPDATE document d JOIN evidence_chunks e ON e.document_id = d.id
+            SET d.file_type = 'md'
+            WHERE d.file_type = 'legacy' AND d.storage_key IS NULL AND (e.id, d.filename) IN %s
+        """, (samples,))
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (10)")
+    return True
+
+
+def migrate_document_delete_name(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 11")
+    if cur.fetchone():
+        return False
+    cur.execute("UPDATE resource SET name = %s WHERE code = 'document:delete'", (RESOURCES["document:delete"],))
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (11)")
+    return True
+
+
 def migrate(database: Database, initial_password: str | None) -> bool:
     with database.transaction() as cur:
         cur.execute("SELECT GET_LOCK(CONCAT('interview_migrate_', MD5(DATABASE())), 15) AS acquired")
@@ -166,7 +246,14 @@ def migrate(database: Database, initial_password: str | None) -> bool:
             updated_accounts = migrate_account_registration(cur)
             updated_library = migrate_library_visibility(cur)
             updated_guest_quota = migrate_guest_quota(cur)
-            return updated_folders or updated_accounts or updated_library or updated_guest_quota
+            updated_storage = migrate_shared_document_storage(cur)
+            updated_images = migrate_document_images(cur)
+            updated_delete_permission = migrate_document_delete_permission(cur)
+            updated_sample_types = migrate_sample_markdown_types(cur)
+            updated_delete_name = migrate_document_delete_name(cur)
+            return any((updated_folders, updated_accounts, updated_library, updated_guest_quota,
+                        updated_storage, updated_images, updated_delete_permission, updated_sample_types,
+                        updated_delete_name))
         if not initial_password or not 12 <= len(initial_password) <= 128:
             raise RuntimeError("首次迁移请配置 12–128 个字符的 ADMIN_BOOTSTRAP_PASSWORD。")
         cur.execute("""
@@ -214,6 +301,11 @@ def migrate(database: Database, initial_password: str | None) -> bool:
         migrate_account_registration(cur)
         migrate_library_visibility(cur)
         migrate_guest_quota(cur)
+        migrate_shared_document_storage(cur)
+        migrate_document_images(cur)
+        migrate_document_delete_permission(cur)
+        migrate_sample_markdown_types(cur)
+        migrate_document_delete_name(cur)
     return True
 
 

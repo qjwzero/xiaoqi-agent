@@ -12,6 +12,7 @@ type DocumentRow = {
   visibility: Visibility
   is_public: boolean
   editable: boolean
+  uploaded: boolean
   has_draft: boolean
   error?: string
 }
@@ -125,6 +126,7 @@ function Library({ permissions }: { permissions: string[] }) {
 
   const refreshFolders = useCallback(async () => setFolders(await api<Folder[]>('/folders')), [])
   const documentsPath = `/documents${folder ? `?folder_id=${folder}` : ''}`
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
   const refreshDocuments = useCallback(async () => setDocs(await api<DocumentRow[]>(documentsPath)), [documentsPath])
   useEffect(() => { void refreshFolders().catch(error => setError(errorText(error))) }, [refreshFolders])
   useEffect(() => {
@@ -167,6 +169,7 @@ function Library({ permissions }: { permissions: string[] }) {
     setDocs([])
     setFolder(id)
     setOperation(null)
+    setDeleteTarget(null)
   }
 
   function moveFolder(source: string, parentId: string | null) {
@@ -195,8 +198,17 @@ function Library({ permissions }: { permissions: string[] }) {
       setDocs([])
       setFolder(removed.parent_id)
       setOperation(null)
+      setDeleteTarget(null)
       await refreshFolders()
     }, '文件夹已删除，资料和子文件夹已移到上一级。', false)
+  }
+
+  function removeDocument(id: string) {
+    void action(async () => {
+      await api(`/documents/${id}`, { method: 'DELETE' })
+      setDocs(rows => rows.filter(row => row.id !== id))
+      setDeleteTarget(null)
+    }, '文档和检索片段已删除。')
   }
 
   function endDrag() {
@@ -268,6 +280,7 @@ function Library({ permissions }: { permissions: string[] }) {
         <h2>上传文档</h2>
         <label htmlFor="document-file">Markdown 或 Word（最大 10 MB）</label>
         <input id="document-file" name="file" type="file" accept=".md,.docx" required/>
+        <p className="muted">Markdown 中的语雀图片会自动发送给 DeepSeek 识别。</p>
         <label htmlFor="document-kind">资料分类</label>
         <select id="document-kind" name="kind" value={kind} onChange={e => setKind(e.target.value)}>
           <option value="general">一般资料</option><option value="technical">通用技术</option><option value="project">项目经历</option>
@@ -333,8 +346,8 @@ function Library({ permissions }: { permissions: string[] }) {
         {docs.length === 0 && <p className="muted">当前文件夹没有文档。</p>}
         {docs.map(doc => <div className="document-row" key={doc.id}>
           <div><strong>{doc.filename}</strong><p className="muted">
-            {doc.editable ? (doc.published ? '已发布' : '草稿') : documentStatuses[doc.status]}
-            {doc.published && doc.has_draft && ' · 有草稿'}
+            {doc.editable && !doc.uploaded ? (doc.published ? '已发布' : '草稿') : documentStatuses[doc.status]}
+            {(doc.published || doc.uploaded) && doc.has_draft && ' · 有草稿'}
             {' · '}{doc.is_public ? '公开' : '私有'}
           </p>
             {doc.error && <p className="document-error">{doc.error}</p>}</div>
@@ -347,6 +360,17 @@ function Library({ permissions }: { permissions: string[] }) {
               onClick={() => setEditor({ documentId: doc.id })}>编辑</button>}
             {doc.status === 'failed' && can('document:upload') && <button className="secondary" disabled={pending}
               onClick={() => void action(() => api(`/documents/${doc.id}/retry`, json('POST')), '已提交重试。')}>重试</button>}
+            {can('document:delete') && (deleteTarget === doc.id
+              ? <div className="stack mini-form" role="group" aria-label={`确认删除 ${doc.filename}`}>
+                <p>删除后，文档、检索片段和关联图片将无法恢复。</p>
+                <div className="row">
+                  <button type="button" className="folder-delete" disabled={pending}
+                    onClick={() => removeDocument(doc.id)}>确认删除</button>
+                  <button type="button" className="quiet" disabled={pending} onClick={() => setDeleteTarget(null)}>取消</button>
+                </div>
+              </div>
+              : <button type="button" className="folder-delete" aria-label={`删除 ${doc.filename}`} disabled={pending}
+                onClick={() => setDeleteTarget(doc.id)}>删除</button>)}
           </div>
         </div>)}
       </section>

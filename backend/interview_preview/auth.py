@@ -29,6 +29,7 @@ RESOURCES = {
     "folder:delete": "删除文件夹",
     "document:upload": "上传和重试资料",
     "document:edit": "创建和编辑 Markdown 草稿",
+    "document:delete": "删除资料",
     "document:publish": "发布资料及设置公开范围",
     "rbac:manage": "管理用户与角色授权",
 }

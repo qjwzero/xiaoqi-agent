@@ -20,17 +20,24 @@ class ModelClient:
         self.settings = settings
         self.client = client
 
-    async def json(self, schema: type[Result], system: str, payload: str) -> Result:
+    async def json(self, schema: type[Result], system: str, payload: str, *, image_url: str | None = None) -> Result:
         if not self.settings.api_key:
             raise ModelError("尚未配置模型服务。")
+        endpoint = urlsplit(self.settings.base_url)
+        if image_url and (endpoint.scheme != "https" or endpoint.hostname != "api.deepseek.com"):
+            raise ModelError("图片识别需要配置 DeepSeek 官方 HTTPS 地址。")
         extra_body = (
             {"thinking": {"type": "disabled"}}
-            if urlsplit(self.settings.base_url).hostname == "api.deepseek.com" else None
+            if endpoint.hostname == "api.deepseek.com" else None
         )
+        content = payload if image_url is None else [
+            {"type": "text", "text": payload},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ]
         try:
             result = await self.client.chat.completions.create(
                 model=self.settings.model,
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": payload}],
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
                 max_tokens=self.settings.max_tokens,
                 response_format={"type": "json_object"},
                 extra_body=extra_body,

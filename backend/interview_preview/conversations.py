@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 from pymysql import MySQLError
 
 from app.llm import ModelError
+from .agent import ConversationAgent
 from .auth import Principal, database, require
 from .database import Database
 from .retrieval import answer
@@ -22,6 +23,7 @@ router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
 chat_access = require("chat:use")
 Question = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)]
+CONTEXT_TURN_PAGE_SIZE = 64
 MESSAGE_FIELDS = """
 id, turn_id, seq, role, content,
 CASE WHEN status = 'processing' AND lease_until <= UTC_TIMESTAMP(6) THEN 'failed' ELSE status END AS status,
@@ -92,25 +94,53 @@ def list_messages(
             "next_before": page[-1]["seq"] if len(rows) > limit else None}
 
 
-def recent_context(cur, session_id: str, sequence: int) -> list[dict]:
-    cur.execute("""
-        SELECT role, content, sources FROM message WHERE session_id = %s AND seq < %s AND status = 'complete'
-        ORDER BY seq DESC LIMIT 12
-    """, (session_id, sequence))
-    rows = cur.fetchall()
-    sources_by_row = [json.loads(row["sources"]) if row["sources"] else [] for row in rows]
-    published = visible_evidence_ids(cur, tuple({
-        source["id"] for sources in sources_by_row for source in sources if source.get("id")
-    }))
-    context = []
-    for row, sources in reversed(list(zip(rows, sources_by_row))):
-        if row["role"] == "user":
-            context.append({"role": "user", "content": row["content"][:400]})
-        else:
-            visible = [source["excerpt"] for source in sources if source.get("id") in published]
-            if visible:
-                context.append({"role": "assistant", "content": "\n".join(visible)[:320]})
-    return context
+def recent_context(
+    store: Database, session_id: str, sequence: int, question: str, agent: ConversationAgent,
+) -> list[dict[str, str]]:
+    budget = agent.model.settings.context_input_budget
+    if agent.intent_input_tokens(question, []) > budget:
+        raise ModelError("当前问题和系统提示已超出模型的输入预算。")
+
+    # Read newest turns first and only keep the contiguous suffix that fits.
+    turns: list[list[dict[str, str]]] = []
+
+    def messages(turn_count: int) -> list[dict[str, str]]:
+        return [message for turn in reversed(turns[:turn_count]) for message in turn]
+
+    with store.transaction() as cur:
+        while True:
+            cur.execute("""
+                SELECT u.seq, u.content AS question, a.content AS answer
+                FROM message u LEFT JOIN message a ON a.session_id = u.session_id AND a.turn_id = u.turn_id
+                    AND a.role = 'assistant' AND a.status = 'complete'
+                WHERE u.session_id = %s AND u.seq < %s AND u.role = 'user' AND u.status = 'complete'
+                ORDER BY u.seq DESC LIMIT %s
+            """, (session_id, sequence, CONTEXT_TURN_PAGE_SIZE))
+            rows = cur.fetchall()
+            if not rows:
+                return messages(len(turns))
+
+            previous_count = len(turns)
+            for row in rows:
+                turn = [{"role": "user", "content": row["question"]}]
+                if row["answer"]:
+                    turn.append({"role": "assistant", "content": row["answer"]})
+                turns.append(turn)
+
+            history = messages(len(turns))
+            if agent.intent_input_tokens(question, history) > budget:
+                # Prior pages fit. Find the longest fitting prefix in newest-first order.
+                low, high = previous_count, len(turns) - 1
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if agent.intent_input_tokens(question, messages(middle)) <= budget:
+                        low = middle
+                    else:
+                        high = middle - 1
+                return messages(low)
+            if len(rows) < CONTEXT_TURN_PAGE_SIZE:
+                return history
+            sequence = rows[-1]["seq"]
 
 
 def begin_turn(store: Database, principal: Principal, session_id: str, turn_id: str, question: str, lease_seconds: int):
@@ -158,7 +188,7 @@ def begin_turn(store: Database, principal: Principal, session_id: str, turn_id: 
             """, (assistant_id, session_id, turn_id, sequence + 1, token, lease_seconds))
         cur.execute("UPDATE `session` SET updated_at = UTC_TIMESTAMP(6), title = IF(%s = 1, %s, title) WHERE id = %s",
                     (sequence, question[:80], session_id))
-        return {"id": assistant_id, "token": token, "history": recent_context(cur, session_id, sequence)}
+        return {"id": assistant_id, "token": token, "sequence": sequence}
 
 
 def finish_turn(store: Database, session_id: str, claim: dict, result: dict | None, error: str | None = None):
@@ -194,8 +224,14 @@ async def post_message(
                                     payload.question, int(timeout) + 15)
     if "message" in claim:
         return claim["message"]
+
+    async def run_turn():
+        agent = request.app.state.agent
+        history = await run_in_threadpool(recent_context, store, session, claim["sequence"], payload.question, agent)
+        return await agent.run(payload.question, history)
+
     try:
-        result = await asyncio.wait_for(request.app.state.agent.run(payload.question, claim["history"]), timeout)
+        result = await asyncio.wait_for(run_turn(), timeout)
     except asyncio.TimeoutError:
         await run_in_threadpool(finish_turn, store, session, claim, None, "model_timeout")
         raise HTTPException(504, "本轮处理超时，可以重试。") from None

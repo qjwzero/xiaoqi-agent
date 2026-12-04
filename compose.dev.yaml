@@ -1,0 +1,7 @@
+services:
+  interview-qa:
+    environment:
+      MYSQL_DATABASE: website-dev
+      DOCUMENT_STORAGE_BACKEND: mysql
+    cpus: 1.0
+    mem_limit: 768m

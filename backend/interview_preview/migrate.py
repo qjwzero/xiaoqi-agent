@@ -233,6 +233,34 @@ def migrate_document_delete_name(cur) -> bool:
     return True
 
 
+def migrate_document_processing(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 12")
+    if cur.fetchone():
+        return False
+    cur.execute("""
+        SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'document' AND COLUMN_NAME = 'vector_requested'
+    """)
+    if not cur.fetchone():
+        cur.execute("ALTER TABLE document ADD COLUMN vector_requested BOOLEAN NOT NULL DEFAULT FALSE")
+    cur.execute("""
+        SELECT DATA_TYPE AS data_type FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'evidence_image' AND COLUMN_NAME = 'content'
+    """)
+    if cur.fetchone()["data_type"] != "longblob":
+        cur.execute("ALTER TABLE evidence_image MODIFY COLUMN content LONGBLOB NOT NULL")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS evidence_vector (
+          evidence_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
+          point_id CHAR(36) CHARACTER SET ascii NOT NULL,
+          content MEDIUMBLOB NOT NULL,
+          FOREIGN KEY (evidence_id) REFERENCES evidence_chunks(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB
+    """)
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (12)")
+    return True
+
+
 def migrate(database: Database, initial_password: str | None) -> bool:
     with database.transaction() as cur:
         cur.execute("SELECT GET_LOCK(CONCAT('interview_migrate_', MD5(DATABASE())), 15) AS acquired")
@@ -251,9 +279,10 @@ def migrate(database: Database, initial_password: str | None) -> bool:
             updated_delete_permission = migrate_document_delete_permission(cur)
             updated_sample_types = migrate_sample_markdown_types(cur)
             updated_delete_name = migrate_document_delete_name(cur)
+            updated_processing = migrate_document_processing(cur)
             return any((updated_folders, updated_accounts, updated_library, updated_guest_quota,
                         updated_storage, updated_images, updated_delete_permission, updated_sample_types,
-                        updated_delete_name))
+                        updated_delete_name, updated_processing))
         if not initial_password or not 12 <= len(initial_password) <= 128:
             raise RuntimeError("首次迁移请配置 12–128 个字符的 ADMIN_BOOTSTRAP_PASSWORD。")
         cur.execute("""
@@ -306,6 +335,7 @@ def migrate(database: Database, initial_password: str | None) -> bool:
         migrate_document_delete_permission(cur)
         migrate_sample_markdown_types(cur)
         migrate_document_delete_name(cur)
+        migrate_document_processing(cur)
     return True
 
 

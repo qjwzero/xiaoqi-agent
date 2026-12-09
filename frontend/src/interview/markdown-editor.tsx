@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { api, errorText, json } from './api'
+import { api, documentKindLabels, errorText, json, type DocumentKind } from './api'
 
 type EditableDocument = {
   id: string
   filename: string
+  kind: DocumentKind
   body: string
   revision: number
   uploaded: boolean
@@ -81,7 +82,7 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
       }))
       setDoc(item)
       setBody(item.body)
-      if (item.queued) setNotice('已提交发布，正在解析正文和图片。')
+      if (item.queued) setNotice('已提交发布，正在后台解析。')
       else setNotice(publish ? '已发布。' : '草稿已保存。')
       onChange()
     } catch (error) { setError(errorText(error)) } finally { setPending(false) }
@@ -100,7 +101,7 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
       {!documentId && !doc && <form className="stack" onSubmit={create}>
         <label>文件名<input value={filename} onChange={event => setFilename(event.target.value)} maxLength={120} required/></label>
         <label>资料分类<select value={kind} onChange={event => setKind(event.target.value)}>
-          <option value="general">一般资料</option><option value="technical">通用技术</option><option value="project">项目经历</option>
+          {Object.entries(documentKindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></label>
         {kind === 'project' && <label>项目名称<input value={projectName} maxLength={120}
           onChange={event => setProjectName(event.target.value)} required/></label>}
@@ -121,7 +122,7 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
           </section>
         </div>
         {!canSave && <p className="error" role="alert">Markdown 正文最多 {doc.max_body_bytes / 1024 ** 2} MB（UTF-8）。</p>}
-        {canPublish && <p className="muted">{doc.uploaded
+        {canPublish && <p className="muted">{doc.uploaded || doc.kind === 'resume'
           ? '发布会更新检索片段，沿用文档现有的公开范围。'
           : '发布后，已登录用户可在问答中检索此版本。'}</p>}
         <div className="row">

@@ -1,5 +1,6 @@
 """Exercise the app against a disposable MySQL schema and a stub DeepSeek API."""
 
+import asyncio
 import base64
 import io
 import json
@@ -22,10 +23,11 @@ from interview_preview.conversations import recent_context
 from interview_preview.database import Database
 from interview_preview.document_images import extract_images
 from interview_preview.guest import GUEST_COOKIE
-from interview_preview.library import MAX_MARKDOWN_BYTES
+from interview_preview.library import CHUNK_SIZE, MAX_MARKDOWN_BYTES, parse_markdown
 from interview_preview.main import create_app
 from interview_preview.migrate import migrate
-from interview_preview.retrieval import load_samples
+from interview_preview.resume import compose_resume
+from interview_preview.retrieval import Evidence, load_samples
 
 
 OOP_QUESTION = "什么是封装继承多态"
@@ -77,13 +79,25 @@ def provider_mock():
                 assert assistant_message["role"] == "assistant"
                 assert assistant_message["content"].startswith("## 回答\n\n")
                 assert "0.75" in assistant_message["content"]
+            resume_overview = question == "能说说你参与过的几个项目吗？"
+            project_detail = question == "你在订单示例项目里怎么做幂等？"
             data = {
-                "intent": "clarify" if question == "哪一个？" else "technical",
+                "intent": ("resume_overview" if resume_overview else "project" if project_detail
+                           else "clarify" if question == "哪一个？" else "technical"),
                 "query": "HashMap 负载因子 扩容 冲突" if followup else question,
+                "project_name": "订单示例" if project_detail else None,
                 "aspects": list(OOP_DEFINITIONS) if question == OOP_QUESTION else [],
                 "keywords": ["load factor"] if followup else [],
                 "alternatives": ["quartzprobe"] if question == "opaqueprobe" else [],
             }
+        elif "以候选人的第一人称" in system["content"]:
+            docs = data["resumes"]
+            fragments = [item for doc in docs for item in doc["fragments"]]
+            assert len(docs) == 2
+            assert {item["excerpt"] for item in fragments} == {
+                "公开简历中的工作背景。", "公开简历中的主要职责。", "第二份公开简历中的项目经历。",
+            }
+            data = {"status": "answered", "markdown": "我负责过项目开发。", "evidence_ids": [item["id"] for item in fragments]}
         elif "撰写一份" in system["content"]:
             assert data["covered_aspects"] and data["evidence"]
             assert "recent_messages" not in data
@@ -322,7 +336,7 @@ def check_markdown_answers(client, session):
 
 
 def check_shared_uploads(db, settings, password):
-    async def idle_worker(_store, _directory, stop, _images):
+    async def idle_worker(_store, _directory, stop, _images, _vector):
         await stop.wait()
 
     markdown = b"\xef\xbb\xbf# Shared note\n\nShared content."
@@ -357,6 +371,112 @@ def check_shared_uploads(db, settings, password):
                 assert {row["document_id"] for row in cur.fetchall()} == {uploads["shared.md"]}
                 cur.execute("SELECT 1 FROM evidence_chunks WHERE document_id = %s", (word_id,))
                 assert not cur.fetchone()
+
+
+def check_recursive_chunks():
+    first = "甲" * 899 + "。"
+    second = "乙" * 799 + "。"
+    chunks, images = parse_markdown(f"# 说明\n\n## 章节\n\n{first}{second}", "说明.md")
+    assert not images
+    assert chunks == [("说明", "章节", first), ("说明", "章节", second)]
+
+    first_line = "- " + "甲" * 860 + "\n"
+    second_line = "- " + "乙" * 850
+    chunks, _ = parse_markdown(first_line + second_line, "列表.md")
+    assert [excerpt for _, _, excerpt in chunks] == [first_line, second_line]
+
+    code = "```java\n" + "a;" * 425 + "\n" + "b;" * 420 + "\n```"
+    chunks, _ = parse_markdown(f"{code}\n代码说明。", "示例.md")
+    assert len(chunks) == 3
+    assert "".join(chunk[2] for chunk in chunks[:2]) == code
+    assert chunks[0][2].endswith("\n") and chunks[-1][2] == "代码说明。"
+
+    for content in (" ".join(["word"] * 500), "甲" * (CHUNK_SIZE + 7)):
+        chunks, _ = parse_markdown(content, "边界.md")
+        pieces = [excerpt for _, _, excerpt in chunks]
+        assert len(pieces) == 2 and "".join(pieces) == content
+        assert all(len(piece) <= CHUNK_SIZE for piece in pieces)
+
+    link = "https://cdn.nlark.com/test-flow.png"
+    chunks, images = parse_markdown(f"# 流程\n\n正文。\n\n![流程]({link})", "流程.md")
+    assert chunks == [("流程", "正文", "正文。")]
+    assert len(images) == 1 and images[0].url == link and images[0].title == "流程"
+    chunks, _ = parse_markdown("\n\n".join(f"第 {i} 个片段。" for i in range(2001)), "长文档.md")
+    assert len(chunks) == 2001
+
+
+def check_async_hybrid_upload(db, settings, password):
+    points = {}
+    release = False
+    embedding_started = False
+    created = False
+
+    async def vector_provider(request):
+        nonlocal embedding_started, created
+        path = request.url.path
+        if "multimodal-embedding" in path:
+            text = json.loads(request.content)["input"]["contents"][0]["text"]
+            if "embeddingfailureprobe" in text:
+                return httpx.Response(503)
+            if "embeddingtimeoutprobe" in text:
+                await asyncio.sleep(20)
+            embedding_started = True
+            while not release:
+                await asyncio.sleep(0.02)
+            return httpx.Response(200, json={"output": {"embeddings": [{"embedding": [0.25, 0.75]}]}})
+        if path == "/collections/async_test":
+            if request.method == "GET" and not created:
+                return httpx.Response(404)
+            created = True
+        elif path.endswith("/scroll"):
+            return httpx.Response(200, json={"result": {"points": list(points.values()), "next_page_offset": None}})
+        elif path.endswith("/points"):
+            points.update({item["id"]: item for item in json.loads(request.content)["points"]})
+        elif path.endswith("/delete"):
+            for point_id in json.loads(request.content)["points"]:
+                points.pop(point_id, None)
+        else:
+            raise AssertionError(path)
+        return httpx.Response(200, json={"result": True})
+
+    env = {"VECTOR_DOCUMENT_IDS": str(uuid4()), "QDRANT_URL": "http://qdrant:6333",
+           "QDRANT_COLLECTION": "async_test", "QDRANT_API_KEY": "test-qdrant", "DASHSCOPE_API_KEY": "test-embedding"}
+    with (
+        patch.dict(os.environ, env),
+        TestClient(create_app(settings, provider_mock(), vector_transport=httpx.MockTransport(vector_provider))) as client,
+    ):
+        checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
+        folder = checked(client.post("/api/folders", json={"name": "异步解析"}), 201)["id"]
+        checked(client.patch(f"/api/folders/{folder}/visibility", json={"visibility": "public"}))
+
+        def upload(text):
+            response = checked(client.post("/api/documents", data={"folder_id": folder},
+                                           files={"file": ("job.md", text.encode())}), 202)
+            assert response["status"] == "pending"
+            return response["id"]
+
+        document = upload("hybriduploadprobe = 987654")
+        wait_document(client, folder, document, "processing")
+        assert not points
+        with db.transaction() as cur:
+            cur.execute("SELECT status FROM document WHERE id = %s", (document,))
+            assert cur.fetchone()["status"] == "parse_processing"
+            cur.execute("SELECT COUNT(*) AS total FROM evidence_chunks WHERE document_id = %s", (document,))
+            assert cur.fetchone()["total"] == 0
+        release = True
+        wait_document(client, folder, document, "ready")
+        assert embedding_started and len(points) == 1
+        with db.transaction() as cur:
+            cur.execute("""
+                SELECT COUNT(*) AS total FROM evidence_vector v JOIN evidence_chunks e ON v.evidence_id = e.id
+                WHERE e.document_id = %s
+            """, (document,))
+            assert cur.fetchone()["total"] == 1
+        failed = upload("embeddingfailureprobe")
+        assert "向量解析" in wait_document(client, folder, failed, "failed")["error"]
+        with patch("interview_preview.library.DOCUMENT_TIMEOUT_SECONDS", 1):
+            delayed = upload("embeddingtimeoutprobe")
+            assert "30 分钟" in wait_document(client, folder, delayed, "failed")["error"]
 
 
 def check_image_evidence(db, settings, password):
@@ -494,7 +614,92 @@ def check_context_budget(db, settings, password):
         assert len(checked(client.get(f"/api/sessions/{session}/messages"))["items"]) == len(history)
 
 
+def check_resume_overview(settings, password):
+    with TestClient(create_app(settings, provider_mock())) as client:
+        checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
+        session = checked(client.post("/api/sessions"), 201)["id"]
+        endpoint = f"/api/sessions/{session}/messages"
+
+        def ask(question):
+            return checked(client.post(endpoint, json={"question": question, "turn_id": str(uuid4())}))
+
+        assert "没有可用的公开简历" in ask("介绍一下你")["content"]
+        folder = checked(client.post("/api/folders", json={"name": "简历问答测试"}), 201)["id"]
+        checked(client.patch(f"/api/folders/{folder}/visibility", json={"visibility": "public"}))
+        first = checked(client.post("/api/documents", data={"kind": "resume", "folder_id": folder}, files={
+            "file": ("public-resume.md", "公开简历中的工作背景。\n\n公开简历中的主要职责。".encode()),
+        }), 202)["id"]
+        assert wait_document(client, folder, first, "ready")["file_type"] == "md"
+
+        def publish_note(name, kind, body, project=None):
+            meta = {"filename": name, "kind": kind, "project_name": project, "folder_id": folder}
+            document = checked(client.post("/api/documents/markdown", json=meta), 201)["id"]
+            checked(client.put(f"/api/documents/{document}/markdown", json={
+                "body": body, "revision": 0, "publish": True,
+            }))
+            return document
+
+        second = publish_note("已有文档", "general", "第二份公开简历中的项目经历。")
+        checked(client.patch(f"/api/documents/{second}/category", json={"kind": "resume"}))
+        private = checked(client.post("/api/documents/markdown", json={"filename": "私有简历", "kind": "resume"}), 201)["id"]
+        checked(client.put(f"/api/documents/{private}/markdown", json={
+            "body": "私有简历内容。", "revision": 0, "publish": True,
+        }))
+        private_row = next(row for row in checked(client.get("/api/documents")) if row["id"] == private)
+        assert not private_row["is_public"]
+        project = publish_note("订单项目", "project", "使用幂等键避免重复订单，项目标记 987654。", "订单示例")
+        overview = ask("介绍一下你")
+        assert overview["result_status"] == "answered"
+        assert {item["document_id"] for item in overview["sources"]} == {first, second}
+        detail = ask("你在订单示例项目里怎么做幂等？")
+        assert detail["result_status"] == "answered"
+        assert {item["document_id"] for item in detail["sources"]} == {project}
+
+    with TestClient(create_app(settings, provider_mock())) as visitor:
+        checked(visitor.get("/api/guest/quota"))
+        result = checked(visitor.post("/api/guest/ask", json={
+            "question": "能说说你参与过的几个项目吗？", "request_id": str(uuid4()),
+        }))
+        assert result["answer"]["status"] == "answered"
+        assert {item["title"] for item in result["answer"]["sources"]} == {"public-resume", "已有文档"}
+
+
+def check_resume_budget():
+    evidence = [
+        Evidence("resume-a:1", "简历甲", "正文", "甲" * 1000, "a", "resume"),
+        Evidence("resume-b:1", "简历乙", "正文", "乙" * 1000, "b", "resume"),
+    ]
+    mapped = []
+
+    class Library:
+        def resume_evidence(self, ids=None):
+            return [item for item in evidence if ids is None or item.id in ids]
+
+        def visible(self, items):
+            return items
+
+    class Model:
+        settings = Settings(context_window=2500, max_tokens=1)
+
+        async def json(self, schema, prompt, payload):
+            docs = json.loads(payload)["resumes"]
+            if "事实摘录" in prompt:
+                assert len(docs) == 1
+                fragment = docs[0]["fragments"][0]
+                mapped.append(fragment["id"])
+                ids = [fragment["id"]]
+            else:
+                assert len(docs) == 2 and all("summary" in doc for doc in docs)
+                ids = [item for doc in docs for item in doc["evidence_ids"]]
+            return schema(status="answered", markdown="有依据的简历信息。", evidence_ids=ids)
+
+    result = asyncio.run(compose_resume(Model(), Library(), "介绍一下你", lambda _prompt, text: len(text)))
+    assert result["status"] == "answered" and mapped == [item.id for item in evidence]
+
+
 def run():
+    check_recursive_chunks()
+    check_resume_budget()
     assert os.environ.get("MYSQL_DATABASE", "").startswith("interview_arch_test_"), "Use a disposable schema"
     initial = "Local-Test-Initial-42"
     password = "Local-Test-Replaced-42"
@@ -532,7 +737,9 @@ def run():
         cur.execute("DROP TABLE document_original")
         cur.execute("DROP TABLE evidence_image")
         cur.execute("ALTER TABLE document DROP COLUMN analyze_images")
-        cur.execute("DELETE FROM schema_migrations WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11)")
+        cur.execute("DROP TABLE evidence_vector")
+        cur.execute("ALTER TABLE document DROP COLUMN vector_requested")
+        cur.execute("DELETE FROM schema_migrations WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11, 12)")
         cur.execute("UPDATE document SET file_type = 'legacy' WHERE file_type = 'md'")
         cur.execute("""
             INSERT INTO document (id, filename, file_type, status) VALUES (%s, 'Old private note', 'md', 'ready')
@@ -777,6 +984,8 @@ def run():
         check_shared_uploads(db, settings, password)
         check_image_evidence(db, settings, password)
         check_context_budget(db, settings, password)
+        check_async_hybrid_upload(db, settings, password)
+        check_resume_overview(settings, password)
 
     print("MySQL migration, uploads, document deletion, cited images, guest quotas, RBAC, conversations, visibility, and LangGraph passed.")
 

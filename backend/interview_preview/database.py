@@ -37,7 +37,7 @@ class Database:
     def ready(self) -> bool:
         try:
             with self.transaction() as cur:
-                cur.execute("SELECT version FROM schema_migrations WHERE version = 11")
+                cur.execute("SELECT version FROM schema_migrations WHERE version = 12")
                 return cur.fetchone() is not None
         except pymysql.MySQLError as error:
             if error.args[0] in (1142, 1146):

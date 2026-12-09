@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react'
-import { api, errorText, json, type Access } from './api'
+import { api, documentKindLabels, errorText, json, type Access, type DocumentKind } from './api'
 import { MarkdownEditor } from './markdown-editor'
 
 type Visibility = 'inherit' | 'public' | 'private'
@@ -7,6 +7,8 @@ type Folder = { id: string; parent_id: string | null; name: string; visibility: 
 type DocumentRow = {
   id: string
   filename: string
+  kind: DocumentKind
+  project_name: string | null
   status: 'pending' | 'processing' | 'ready' | 'failed'
   published: boolean
   visibility: Visibility
@@ -21,7 +23,7 @@ type Role = { id: string; code: string; name: string; resources: string[] }
 type Resource = { code: string; name: string }
 
 const documentStatuses: Record<DocumentRow['status'], string> = {
-  pending: '待处理', processing: '处理中', ready: '就绪', failed: '解析失败',
+  pending: '解析中 · 排队', processing: '解析中', ready: '就绪', failed: '解析失败',
 }
 
 function VisibilitySelect({ label, value, disabled, onChange }: {
@@ -111,6 +113,7 @@ function Library({ permissions }: { permissions: string[] }) {
   const [dragging, setDragging] = useState<string | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null | undefined>()
   const [editor, setEditor] = useState<{ documentId: string | null } | null>(null)
+  const [category, setCategory] = useState<Pick<DocumentRow, 'id' | 'filename' | 'kind' | 'project_name'> | null>(null)
   const can = (resource: string) => permissions.includes(resource)
   const byId = useMemo(() => new Map(folders.map(item => [item.id, item])), [folders])
   const childrenByParent = useMemo(() => {
@@ -170,6 +173,7 @@ function Library({ permissions }: { permissions: string[] }) {
     setFolder(id)
     setOperation(null)
     setDeleteTarget(null)
+    setCategory(null)
   }
 
   function moveFolder(source: string, parentId: string | null) {
@@ -199,6 +203,7 @@ function Library({ permissions }: { permissions: string[] }) {
       setFolder(removed.parent_id)
       setOperation(null)
       setDeleteTarget(null)
+      setCategory(null)
       await refreshFolders()
     }, '文件夹已删除，资料和子文件夹已移到上一级。', false)
   }
@@ -208,7 +213,20 @@ function Library({ permissions }: { permissions: string[] }) {
       await api(`/documents/${id}`, { method: 'DELETE' })
       setDocs(rows => rows.filter(row => row.id !== id))
       setDeleteTarget(null)
+      setCategory(current => current?.id === id ? null : current)
     }, '文档和检索片段已删除。')
+  }
+
+  function saveCategory(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!category) return
+    void action(async () => {
+      await api(`/documents/${category.id}/category`, json('PATCH', {
+        kind: category.kind,
+        project_name: category.kind === 'project' ? category.project_name : null,
+      }))
+      setCategory(null)
+    }, '资料分类已更新。')
   }
 
   function endDrag() {
@@ -256,7 +274,7 @@ function Library({ permissions }: { permissions: string[] }) {
       form.reset()
       setKind('general')
       setProject('')
-    }, '文档已上传，等待解析。')
+    }, '文档已上传，后台正在解析。')
   }
 
   return <div className="workspace library-layout">
@@ -281,9 +299,10 @@ function Library({ permissions }: { permissions: string[] }) {
         <label htmlFor="document-file">Markdown 或 Word（最大 10 MB）</label>
         <input id="document-file" name="file" type="file" accept=".md,.docx" required/>
         <p className="muted">Markdown 中的语雀图片会自动发送给 DeepSeek 识别。</p>
+        <p className="muted">启用向量检索时，文档片段的文字会发送给 Embedding 服务。</p>
         <label htmlFor="document-kind">资料分类</label>
         <select id="document-kind" name="kind" value={kind} onChange={e => setKind(e.target.value)}>
-          <option value="general">一般资料</option><option value="technical">通用技术</option><option value="project">项目经历</option>
+          {Object.entries(documentKindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
         {kind === 'project' && <>
           <label htmlFor="project-name">项目名称</label>
@@ -343,12 +362,26 @@ function Library({ permissions }: { permissions: string[] }) {
           <div className="row"><button type="button" className="folder-delete" disabled={pending} onClick={removeFolder}>确认删除</button>
             <button type="button" className="quiet" disabled={pending} onClick={() => setOperation(null)}>取消</button></div>
         </div>}
+        {category && <form className="stack mini-form" onSubmit={saveCategory}>
+          <strong>修改「{category.filename}」的分类</strong>
+          <label>资料分类<select value={category.kind} disabled={pending}
+            onChange={event => setCategory({ ...category, kind: event.target.value as DocumentKind })}>
+            {Object.entries(documentKindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
+          {category.kind === 'project' && <label>项目名称<input value={category.project_name ?? ''} maxLength={120} required
+            disabled={pending} onChange={event => setCategory({ ...category, project_name: event.target.value })}/></label>}
+          <div className="row"><button className="primary" disabled={pending}>保存分类</button>
+            <button type="button" className="quiet" disabled={pending} onClick={() => setCategory(null)}>取消</button></div>
+        </form>}
         {docs.length === 0 && <p className="muted">当前文件夹没有文档。</p>}
         {docs.map(doc => <div className="document-row" key={doc.id}>
           <div><strong>{doc.filename}</strong><p className="muted">
-            {doc.editable && !doc.uploaded ? (doc.published ? '已发布' : '草稿') : documentStatuses[doc.status]}
+            {doc.status === 'ready' && doc.editable && !doc.uploaded
+              ? (doc.published ? '已发布' : '草稿') : documentStatuses[doc.status]}
             {(doc.published || doc.uploaded) && doc.has_draft && ' · 有草稿'}
             {' · '}{doc.is_public ? '公开' : '私有'}
+            {' · '}{documentKindLabels[doc.kind]}
+            {doc.kind === 'project' && doc.project_name && ` · ${doc.project_name}`}
           </p>
             {doc.error && <p className="document-error">{doc.error}</p>}</div>
           <div className="row library-options">
@@ -358,6 +391,9 @@ function Library({ permissions }: { permissions: string[] }) {
               }}/>}
             {doc.editable && can('document:edit') && <button type="button" className="secondary" disabled={pending}
               onClick={() => setEditor({ documentId: doc.id })}>编辑</button>}
+            {can('document:edit') && <button type="button" className="secondary"
+              disabled={pending || (doc.status !== 'ready' && doc.status !== 'failed')}
+              onClick={() => setCategory(doc)}>修改分类</button>}
             {doc.status === 'failed' && can('document:upload') && <button className="secondary" disabled={pending}
               onClick={() => void action(() => api(`/documents/${doc.id}/retry`, json('POST')), '已提交重试。')}>重试</button>}
             {can('document:delete') && (deleteTarget === doc.id

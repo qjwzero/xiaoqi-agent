@@ -22,6 +22,7 @@ from . import auth, conversations, guest, library
 from .agent import ConversationAgent
 from .database import Database
 from .document_images import ImageReader, router as image_router
+from .hybrid import VectorSearch, VectorSettings, recall, vector_worker
 from .retrieval import SOURCE_DIR, LibraryIndex, answer, assess_evidence, compose_answer
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 def create_app(
     settings: Settings | None = None, transport: httpx.AsyncBaseTransport | None = None, *,
-    image_transport: httpx.AsyncBaseTransport | None = None,
+    image_transport: httpx.AsyncBaseTransport | None = None, vector_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
 
@@ -42,12 +43,15 @@ def create_app(
             raise RuntimeError("请先完成 MySQL 架构迁移，并确认应用账号有访问权限。")
         timeout = min(config.timeout_seconds, 90)
         app.state.turn_timeout = timeout
+        app.state.vector_search = None
         stop = asyncio.Event()
         workers = []
         async with (
             httpx.AsyncClient(timeout=min(timeout, 30), transport=transport) as http,
             httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False,
                               transport=image_transport) as image_http,
+            httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False,
+                              transport=vector_transport) as vector_http,
         ):
             client = AsyncOpenAI(
                 api_key=config.api_key or "unconfigured", base_url=config.base_url,
@@ -65,18 +69,29 @@ def create_app(
                     app.state.document_dir.mkdir(parents=True, exist_ok=True)
                 app.state.library_index = LibraryIndex(store)
                 await run_in_threadpool(app.state.library_index.current)
-                app.state.agent = ConversationAgent(app.state.model, app.state.library_index)
+                vector_settings = VectorSettings.from_env()
+                if vector_settings is not None:
+                    app.state.vector_search = VectorSearch(vector_settings, vector_http)
+                app.state.agent = ConversationAgent(app.state.model, app.state.library_index, app.state.vector_search)
                 app.state.guest_secret = await run_in_threadpool(guest.load_secret, store)
                 image_reader = ImageReader(image_http, app.state.model)
-                workers = [
-                    asyncio.create_task(library.document_worker(store, app.state.document_dir, stop, image_reader)),
+                workers.extend((
+                    asyncio.create_task(library.document_worker(
+                        store, app.state.document_dir, stop, image_reader, app.state.vector_search,
+                    )),
                     asyncio.create_task(guest.expiration_worker(store, stop)),
-                ]
+                ))
+                if app.state.vector_search is not None:
+                    workers.append(asyncio.create_task(
+                        vector_worker(app.state.vector_search, app.state.library_index, stop),
+                    ))
             try:
                 yield
             finally:
                 stop.set()
-                await asyncio.gather(*workers)
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
 
     app = FastAPI(title="Interview QA", lifespan=lifespan)
     app.include_router(auth.router)
@@ -111,8 +126,11 @@ def create_app(
         async def generate():
             library = request.app.state.library_index
             model = request.app.state.model
-            index = await run_in_threadpool(library.current)
-            candidates = await run_in_threadpool(index.search, question)
+            overview = await request.app.state.agent.single_resume(question)
+            if overview is not None:
+                return overview
+            result = await recall(library, question, vector=request.app.state.vector_search)
+            candidates = result.merged()
             if not candidates:
                 return answer("insufficient_evidence", [], [])
             if not config.api_key:

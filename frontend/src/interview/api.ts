@@ -9,6 +9,11 @@ export type Source = { id?: string; document_id?: string; title: string; section
 export type AnswerStatus = 'answered' | 'partial' | 'insufficient_evidence' | 'clarify'
 export type Answer = { status: AnswerStatus; answer: string; sources: Source[] }
 
+export const documentKindLabels = {
+  general: '一般资料', technical: '通用技术', project: '项目经历', resume: '简历',
+} as const
+export type DocumentKind = keyof typeof documentKindLabels
+
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
     super(message)

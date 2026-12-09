@@ -3,5 +3,12 @@ services:
     environment:
       MYSQL_DATABASE: website-dev
       DOCUMENT_STORAGE_BACKEND: mysql
+      VECTOR_DOCUMENT_IDS: ${VECTOR_DOCUMENT_IDS:-}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
     cpus: 1.0
     mem_limit: 768m

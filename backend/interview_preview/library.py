@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -24,8 +26,9 @@ from lxml.etree import XMLSyntaxError
 from app.llm import ModelError
 from .auth import Principal, database, require
 from .database import Database
-from .document_images import (IMAGE_TIMEOUT, MAX_IMAGES_PER_DOCUMENT, ImageEvidence, ImageInputError,
-                              ImageReader, ImageReference, extract_images)
+from .document_images import ImageEvidence, ImageInputError, ImageReader, ImageReference, extract_images
+from .hybrid import VECTOR_FAILURES, VectorSearch
+from .retrieval import Evidence
 from .visibility import (DOCUMENT_VISIBILITY, FOLDER_VISIBILITY, Visibility,
                          folder_is_public, invalidate_index)
 
@@ -35,16 +38,26 @@ logger = logging.getLogger(__name__)
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_MARKDOWN_BYTES = 1024 * 1024
 MAX_WORD_BYTES = 50 * 1024 * 1024
-MAX_CHUNKS = 2000
+DOCUMENT_TIMEOUT_SECONDS = 30 * 60
+DOCUMENT_TIMEOUT_MESSAGE = "解析超时，单份文档最多处理 30 分钟。请重试或拆分文件。"
 CHUNK_SIZE = 1600
+CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+LINE_BOUNDARY = re.compile(r"(?<=\n)")
+TEXT_BOUNDARIES = (
+    re.compile(r"(?<=\n\n)"),
+    LINE_BOUNDARY,
+    re.compile(r"(?<=[。！？；!?;])|(?<=\.)(?=\s|$)"),
+    re.compile(r"(?<=[ \t])"),
+)
 DOCUMENT_FIELDS = (
     "d.id, d.folder_id, d.filename, d.file_type, d.size_bytes, d.kind, d.project_name, "
-    "CASE WHEN d.status IN ('image_pending', 'edit_pending') THEN 'pending' "
-    "WHEN d.status IN ('image_processing', 'edit_processing') THEN 'processing' "
+    "CASE WHEN d.status IN ('image_pending', 'edit_pending', 'parse_pending') THEN 'pending' "
+    "WHEN d.status IN ('image_processing', 'edit_processing', 'parse_processing') THEN 'processing' "
     "ELSE d.status END AS status, d.visibility, d.error, d.created_at"
 )
 EDITABLE_MARKDOWN = "d.file_type = 'md' AND (d.markdown_draft IS NOT NULL OR d.storage_key IS NOT NULL)"
 Filename = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+DocumentKind = Literal["general", "technical", "project", "resume"]
 
 
 class NewFolder(BaseModel):
@@ -60,7 +73,7 @@ class FolderUpdate(BaseModel):
 
 class UploadMetadata(BaseModel):
     folder_id: UUID | None = None
-    kind: Literal["general", "technical", "project"] = "general"
+    kind: DocumentKind = "general"
     project_name: Filename | None = None
 
 
@@ -70,6 +83,12 @@ class Publication(BaseModel):
 
 class VisibilityUpdate(BaseModel):
     visibility: Visibility
+
+
+class DocumentCategory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: DocumentKind
+    project_name: Filename | None = None
 
 
 class NewMarkdown(UploadMetadata):
@@ -85,6 +104,10 @@ class MarkdownUpdate(BaseModel):
 
 
 class ParseError(Exception):
+    pass
+
+
+class DocumentDeadlineExceeded(Exception):
     pass
 
 
@@ -255,7 +278,7 @@ def documents(folder_id: UUID | None = None, store: Database = Depends(database)
 
 
 def save_upload(store: Database, path: Path | None, filename: str, extension: str, data: bytes,
-                metadata: UploadMetadata, visibility: Visibility):
+                metadata: UploadMetadata, visibility: Visibility, vector_requested: bool):
     document_id = str(uuid4())
     folder = str(metadata.folder_id) if metadata.folder_id else None
     analyze_images = extension == "md"
@@ -271,11 +294,11 @@ def save_upload(store: Database, path: Path | None, filename: str, extension: st
             cur.execute("""
                 INSERT INTO document
                     (id, folder_id, filename, storage_key, file_type, size_bytes, sha256, kind, project_name,
-                     status, visibility, analyze_images)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     status, visibility, analyze_images, vector_requested)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, (document_id, folder, filename, document_id, extension, len(data),
                   hashlib.sha256(data).hexdigest(), metadata.kind, metadata.project_name,
-                  "image_pending" if analyze_images else "pending", visibility, analyze_images))
+                  "parse_pending", visibility, analyze_images, vector_requested))
             if target is None:
                 cur.execute("INSERT INTO document_original (document_id, content) VALUES (%s, %s)", (document_id, data))
         except Exception:
@@ -317,7 +340,8 @@ async def upload(request: Request, principal: Principal = Depends(require("docum
             raise HTTPException(413, "文件需有内容且不超过 10 MB。")
     visibility = "inherit" if "document:publish" in principal.resources else "private"
     return await run_in_threadpool(save_upload, store, request.app.state.document_dir,
-                                   filename, extension[1:], data, metadata, visibility)
+                                   filename, extension[1:], data, metadata, visibility,
+                                   metadata.kind != "resume" and request.app.state.vector_search is not None)
 
 
 @router.patch("/documents/{document_id}", dependencies=[Depends(require("document:publish"))])
@@ -411,6 +435,26 @@ def set_document_visibility(document_id: UUID, payload: VisibilityUpdate, store:
     return {"id": identifier, "visibility": payload.visibility}
 
 
+@router.patch("/documents/{document_id}/category", dependencies=[Depends(require("document:edit"))])
+def set_document_category(document_id: UUID, payload: DocumentCategory, store: Database = Depends(database)):
+    project = payload.project_name if payload.kind == "project" else None
+    if payload.kind == "project" and not project:
+        raise HTTPException(422, "项目资料需要填写项目名称。")
+    identifier = str(document_id)
+    with store.transaction() as cur:
+        cur.execute("SELECT status FROM document WHERE id = %s AND status <> 'deleting' FOR UPDATE", (identifier,))
+        doc = cur.fetchone()
+        if not doc:
+            raise HTTPException(404, "资料不存在。")
+        if doc["status"] not in ("ready", "failed"):
+            raise HTTPException(409, "请等文档解析完成后再修改分类。")
+        cur.execute("UPDATE document SET kind = %s, project_name = %s WHERE id = %s",
+                    (payload.kind, project, identifier))
+        if cur.rowcount:
+            invalidate_index(cur)
+    return {"id": identifier, "kind": payload.kind, "project_name": project}
+
+
 @router.post("/documents/markdown", status_code=201, dependencies=[Depends(require("document:edit"))])
 def create_markdown(payload: NewMarkdown, store: Database = Depends(database)):
     if payload.kind == "project" and not payload.project_name:
@@ -430,7 +474,8 @@ def create_markdown(payload: NewMarkdown, store: Database = Depends(database)):
             INSERT INTO document (id, folder_id, filename, file_type, kind, project_name, status, markdown_draft)
             VALUES (%s, %s, %s, 'md', %s, %s, 'ready', '')
         """, (identifier, folder, filename, payload.kind, payload.project_name if payload.kind == "project" else None))
-    return {"id": identifier, "filename": filename, "body": "", "revision": 0, "published": False, "uploaded": False,
+    return {"id": identifier, "filename": filename, "kind": payload.kind, "body": "", "revision": 0,
+            "published": False, "uploaded": False,
             "max_body_bytes": MAX_MARKDOWN_BYTES}
 
 
@@ -438,7 +483,7 @@ def create_markdown(payload: NewMarkdown, store: Database = Depends(database)):
 def get_markdown(document_id: UUID, request: Request, store: Database = Depends(database)):
     with store.transaction() as cur:
         cur.execute(f"""
-            SELECT id, filename, storage_key, markdown_draft AS body, markdown_revision AS revision, published
+            SELECT id, filename, kind, storage_key, markdown_draft AS body, markdown_revision AS revision, published
             FROM document d WHERE d.id = %s AND d.status <> 'deleting' AND {EDITABLE_MARKDOWN}
         """, (str(document_id),))
         doc = cur.fetchone()
@@ -456,7 +501,7 @@ def get_markdown(document_id: UUID, request: Request, store: Database = Depends(
 
 
 @router.put("/documents/{document_id}/markdown")
-def save_markdown(document_id: UUID, payload: MarkdownUpdate,
+def save_markdown(document_id: UUID, payload: MarkdownUpdate, request: Request,
                   principal: Principal = Depends(require("document:edit")), store: Database = Depends(database)):
     if payload.publish:
         check_publication_permission(principal)
@@ -471,7 +516,7 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate,
         if payload.publish:
             lock_folder_tree(cur)
         cur.execute(f"""
-            SELECT filename, folder_id, visibility, published, markdown_revision, storage_key
+            SELECT filename, folder_id, visibility, published, markdown_revision, storage_key, kind, vector_requested
             FROM document d WHERE d.id = %s AND d.status <> 'deleting' AND {EDITABLE_MARKDOWN} FOR UPDATE
         """, (identifier,))
         doc = cur.fetchone()
@@ -490,27 +535,34 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate,
         """, (payload.body, revision, len(data), hashlib.sha256(data).hexdigest(), identifier))
         queued = False
         if payload.publish:
+            vector = request.app.state.vector_search
+            vector_requested = doc["kind"] != "resume" and (
+                doc["vector_requested"] or (vector is not None and vector.settings.approves_document(identifier))
+            )
             try:
                 chunks, refs = parse_markdown(payload.body, doc["filename"])
-                queued = uploaded and bool(refs)
-                if not chunks and not queued:
+                analyze_images = uploaded and bool(refs)
+                queued = analyze_images or vector_requested
+                if not chunks and not analyze_images:
                     raise ParseError("文档中没有可检索的正文。")
             except ParseError as exc:
                 raise HTTPException(422, str(exc)) from None
             visibility = doc["visibility"]
-            if not uploaded and (
+            if not uploaded and doc["kind"] != "resume" and (
                 visibility == "private" or (visibility == "inherit" and not folder_is_public(cur, doc["folder_id"]))
             ):
                 visibility = "public"
             cur.execute("""
                 UPDATE document SET markdown_published = %s, published = TRUE, visibility = %s, status = %s,
-                  analyze_images = analyze_images OR %s, error = NULL, lease_token = NULL, lease_until = NULL
+                  analyze_images = analyze_images OR %s, vector_requested = %s,
+                  error = NULL, lease_token = NULL, lease_until = NULL
                 WHERE id = %s
-            """, (payload.body, visibility, "edit_pending" if queued else "ready", queued, identifier))
+            """, (payload.body, visibility, "parse_pending" if queued else "ready",
+                  analyze_images, vector_requested, identifier))
             if not queued:
                 replace_document_chunks(cur, identifier, f"{identifier}:v{revision}", chunks)
             invalidate_index(cur)
-        return {"id": identifier, "filename": doc["filename"], "body": payload.body, "revision": revision,
+        return {"id": identifier, "filename": doc["filename"], "kind": doc["kind"], "body": payload.body, "revision": revision,
                 "published": payload.publish or uploaded or bool(doc["published"]), "uploaded": uploaded,
                 "max_body_bytes": MAX_MARKDOWN_BYTES, "queued": queued}
 
@@ -520,9 +572,7 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate,
 def retry(document_id: UUID, store: Database = Depends(database)):
     with store.transaction() as cur:
         cur.execute("""
-            UPDATE document SET status = CASE
-              WHEN markdown_published IS NOT NULL THEN 'edit_pending'
-              WHEN analyze_images THEN 'image_pending' ELSE 'pending' END, error = NULL
+            UPDATE document SET status = 'parse_pending', error = NULL
             WHERE id = %s AND status = 'failed'
         """, (str(document_id),))
         if not cur.rowcount:
@@ -536,11 +586,13 @@ def markdown_blocks(text: str, filename: str):
     buffer = []
     fence = None
     for line in text.splitlines():
-        match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        match = CODE_FENCE.match(line)
         if fence:
             buffer.append(line)
             if match and match[1][0] == fence[0] and len(match[1]) >= len(fence) and not line[match.end():].strip():
                 fence = None
+                yield title, section, "\n".join(buffer).strip()
+                buffer.clear()
             continue
         heading = re.match(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$", line)
         if heading or not line.strip() or match:
@@ -594,13 +646,45 @@ def chunk_blocks(blocks, *, allow_empty: bool = False) -> list[tuple[str, str, s
     chunks = []
     for title, section, excerpt in blocks:
         excerpt = excerpt.strip(" |\n\t")
-        for start in range(0, len(excerpt), CHUNK_SIZE):
-            chunks.append((title[:500], section[:500], excerpt[start:start + CHUNK_SIZE]))
-            if len(chunks) > MAX_CHUNKS:
-                raise ParseError("文档可检索片段过多，请拆分后发布。")
+        if not excerpt:
+            continue
+        boundaries = (LINE_BOUNDARY,) if CODE_FENCE.match(excerpt) else TEXT_BOUNDARIES
+        for part in split_excerpt(excerpt, boundaries):
+            chunks.append((title[:500], section[:500], part))
     if not chunks and not allow_empty:
         raise ParseError("文档中没有可检索的正文。")
     return chunks
+
+
+def split_excerpt(excerpt: str, boundaries: tuple[re.Pattern[str], ...]) -> Iterator[str]:
+    if len(excerpt) <= CHUNK_SIZE:
+        yield excerpt
+        return
+    if not boundaries:
+        for start in range(0, len(excerpt), CHUNK_SIZE):
+            yield excerpt[start:start + CHUNK_SIZE]
+        return
+
+    # Pack adjacent units at this level. Only split a long unit at a finer boundary.
+    separator, finer = boundaries[0], boundaries[1:]
+    ends = chain((match.end() for match in separator.finditer(excerpt)), (len(excerpt),))
+    start = 0
+    buffer = ""
+    for end in ends:
+        part = excerpt[start:end]
+        start = end
+        if len(part) > CHUNK_SIZE:
+            if buffer:
+                yield buffer
+                buffer = ""
+            yield from split_excerpt(part, finer)
+        else:
+            if len(buffer) + len(part) > CHUNK_SIZE:
+                yield buffer
+                buffer = ""
+            buffer += part
+    if buffer:
+        yield buffer
 
 
 def parse_markdown(text: str, filename: str) -> tuple[list[tuple[str, str, str]], list[ImageReference]]:
@@ -649,20 +733,25 @@ def claim_document(store: Database) -> dict | None:
     lease = str(uuid4())
     with store.transaction() as cur:
         cur.execute("""
-            SELECT id, storage_key, filename, file_type, analyze_images, markdown_published FROM document
-            WHERE status IN ('pending', 'image_pending', 'edit_pending')
-               OR (status IN ('processing', 'image_processing', 'edit_processing') AND lease_until < UTC_TIMESTAMP(6))
+            UPDATE document SET status = 'failed', error = %s, lease_token = NULL, lease_until = NULL
+            WHERE status IN ('processing', 'image_processing', 'edit_processing', 'parse_processing')
+              AND lease_until <= UTC_TIMESTAMP(6)
+        """, (DOCUMENT_TIMEOUT_MESSAGE,))
+        if cur.rowcount:
+            invalidate_index(cur)
+        cur.execute("""
+            SELECT id, storage_key, filename, file_type, analyze_images, markdown_published,
+                   vector_requested, kind, project_name FROM document
+            WHERE status IN ('pending', 'image_pending', 'edit_pending', 'parse_pending')
             ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
         """)
         doc = cur.fetchone()
         if not doc:
             return None
         cur.execute("""
-            UPDATE document SET status = CASE
-              WHEN status IN ('edit_pending', 'edit_processing') THEN 'edit_processing'
-              WHEN analyze_images THEN 'image_processing' ELSE 'processing' END, lease_token = %s,
-              lease_until = UTC_TIMESTAMP(6) + INTERVAL 2 MINUTE WHERE id = %s
-        """, (lease, doc["id"]))
+            UPDATE document SET status = 'parse_processing', lease_token = %s,
+              lease_until = UTC_TIMESTAMP(6) + INTERVAL %s SECOND WHERE id = %s
+        """, (lease, DOCUMENT_TIMEOUT_SECONDS, doc["id"]))
         return {**doc, "lease": lease}
 
 
@@ -683,76 +772,122 @@ def parse_document_version(store: Database, directory: Path | None, doc: dict):
     return parse_document(original_source(store, directory, doc), doc)
 
 
+def current_parse_visibility(store: Database, doc: dict) -> bool:
+    with store.transaction() as cur:
+        cur.execute(f"""
+            {FOLDER_VISIBILITY}
+            SELECT {DOCUMENT_VISIBILITY} AS is_public FROM document d
+            LEFT JOIN folder_visibility f ON f.id = d.folder_id
+            WHERE d.id = %s AND d.lease_token = %s AND d.lease_until > UTC_TIMESTAMP(6)
+        """, (doc["id"], doc["lease"]))
+        row = cur.fetchone()
+        if row is None:
+            raise DocumentDeadlineExceeded
+        return bool(row["is_public"])
+
+
+def image_chunks(images: list[tuple[ImageReference, ImageEvidence]]) -> list[tuple[str, str, str]]:
+    return [
+        (ref.title, img.description.title if ref.section == "正文" else f"{ref.section} · {img.description.title}",
+         img.description.description)
+        for ref, img in images
+    ]
+
+
 def finish_document(
     store: Database, doc: dict, chunks: list[tuple[str, str, str]],
     images: list[tuple[ImageReference, ImageEvidence]], status: str, message: str | None,
+    cache: list[tuple[str, str, bytes]] | None = None,
 ):
     with store.transaction() as cur:
-        cur.execute("SELECT lease_token FROM document WHERE id = %s FOR UPDATE", (doc["id"],))
+        cur.execute("""
+            SELECT lease_token, lease_until <= UTC_TIMESTAMP(6) AS expired FROM document WHERE id = %s FOR UPDATE
+        """, (doc["id"],))
         current = cur.fetchone()
         if not current or current["lease_token"] != doc["lease"]:
             return
+        if current["expired"]:
+            status, message = "failed", DOCUMENT_TIMEOUT_MESSAGE
         if status == "ready":
-            image_chunks = [
-                (ref.title, img.description.title if ref.section == "正文" else f"{ref.section} · {img.description.title}",
-                 img.description.description)
-                for ref, img in images
-            ]
-            prefix = f"{doc['id']}:{doc['lease']}" if doc["markdown_published"] is not None else doc["id"]
-            replace_document_chunks(cur, doc["id"], prefix, [*chunks, *image_chunks])
+            prefix = f"{doc['id']}:{doc['lease']}"
+            replace_document_chunks(cur, doc["id"], prefix, [*chunks, *image_chunks(images)])
             for ordinal, (_, img) in enumerate(images, len(chunks) + 1):
                 cur.execute("""
                     INSERT INTO evidence_image (id, evidence_id, media_type, content) VALUES (%s, %s, %s, %s)
                 """, (str(uuid4()), f"{prefix}:{ordinal}", img.media_type, img.content))
-            invalidate_index(cur)
+            if cache:
+                cur.executemany("INSERT INTO evidence_vector (evidence_id, point_id, content) VALUES (%s, %s, %s)", cache)
+        invalidate_index(cur)
         cur.execute("""
             UPDATE document SET status = %s, error = %s, lease_token = NULL, lease_until = NULL WHERE id = %s
-        """, (status, message, doc["id"]))
+            AND (%s <> 'ready' OR lease_until > UTC_TIMESTAMP(6))
+        """, (status, message, doc["id"], status))
+        if not cur.rowcount:
+            raise DocumentDeadlineExceeded
 
 
-async def process_one(store: Database, directory: Path | None, image_reader: ImageReader) -> bool:
+async def process_one(
+    store: Database, directory: Path | None, image_reader: ImageReader, vector: VectorSearch | None = None,
+) -> bool:
     doc = await run_in_threadpool(claim_document, store)
     if not doc:
         return False
+    stage = "读取和切片"
     try:
-        chunks, refs = await run_in_threadpool(parse_document_version, store, directory, doc)
-    except MySQLError:
+        async with asyncio.timeout(DOCUMENT_TIMEOUT_SECONDS):
+            chunks, refs = await asyncio.to_thread(parse_document_version, store, directory, doc)
+            images = []
+            warning = None
+            if doc["analyze_images"] and refs:
+                stage = "图片识别"
+                for ref in refs:
+                    try:
+                        images.append((ref, await image_reader.read(ref.url)))
+                    except ImageInputError:
+                        continue
+                skipped = len(refs) - len(images)
+                if skipped:
+                    warning = f"{skipped} 张图片未生成可检索说明，链接或图片格式不受支持。"
+            if not chunks and not images:
+                raise ParseError(warning or "文档中没有可检索的正文或图片说明。")
+
+            cache = None
+            if doc["kind"] != "resume" and doc["vector_requested"]:
+                stage = "向量解析和入库"
+                if vector is None:
+                    raise ParseError("当前后端的向量服务未配置，请配置后重试。")
+                public = await run_in_threadpool(current_parse_visibility, store, doc)
+                evidence = [
+                    Evidence(f"{doc['id']}:{doc['lease']}:{ordinal}", title, section, excerpt, doc["id"],
+                             doc["kind"], doc["project_name"], vector_requested=True)
+                    for ordinal, (title, section, excerpt) in enumerate([*chunks, *image_chunks(images)], 1)
+                ]
+                cache = await vector.prepare_document(evidence, doc["lease"], public=public)
+        stage = "保存解析结果"
+        await run_in_threadpool(finish_document, store, doc, chunks, images, "ready", warning, cache)
+    except asyncio.CancelledError:
+        await run_in_threadpool(finish_document, store, doc, [], [], "failed", "解析因服务停止中断，请重试。")
         raise
+    except (TimeoutError, DocumentDeadlineExceeded):
+        await run_in_threadpool(finish_document, store, doc, [], [], "failed", DOCUMENT_TIMEOUT_MESSAGE)
     except ParseError as exc:
         await run_in_threadpool(finish_document, store, doc, [], [], "failed", str(exc))
-        return True
+    except (ModelError, *VECTOR_FAILURES, MySQLError) as exc:
+        logger.warning("Document parsing failed for %s at %s (%s)", doc["id"], stage, type(exc).__name__)
+        await run_in_threadpool(finish_document, store, doc, [], [], "failed", f"{stage}失败，请查看服务配置后重试。")
     except Exception:
-        logger.warning("Unexpected document parser error for %s", doc["id"])
-        await run_in_threadpool(finish_document, store, doc, [], [], "failed", "解析器无法处理此文档。")
-        return True
-
-    images = []
-    message = None
-    if doc["analyze_images"] and refs:
-        limit = min(MAX_IMAGES_PER_DOCUMENT, MAX_CHUNKS - len(chunks))
-        for ref in refs[:limit]:
-            try:
-                img = await asyncio.wait_for(image_reader.read(ref.url), IMAGE_TIMEOUT)
-            except (httpx.HTTPError, httpx.InvalidURL, ModelError, ImageInputError, asyncio.TimeoutError) as exc:
-                logger.info("Image evidence skipped for document %s (%s)", doc["id"], type(exc).__name__)
-            else:
-                images.append((ref, img))
-        skipped = len(refs) - len(images)
-        if skipped:
-            message = f"{skipped} 张图片未生成可检索说明。每份文档最多识别 {MAX_IMAGES_PER_DOCUMENT} 张图片。"
-    status = "ready" if chunks or images else "failed"
-    if status == "failed":
-        message = message or "文档中没有可检索的正文或图片说明。"
-    await run_in_threadpool(finish_document, store, doc, chunks, images, status, message)
+        logger.exception("Unexpected document parsing error for %s at %s", doc["id"], stage)
+        await run_in_threadpool(finish_document, store, doc, [], [], "failed", f"{stage}失败，请重试。")
     return True
 
 
-async def document_worker(store: Database, directory: Path | None, stop: asyncio.Event, image_reader: ImageReader):
+async def document_worker(store: Database, directory: Path | None, stop: asyncio.Event, image_reader: ImageReader,
+                          vector: VectorSearch | None = None):
     while not stop.is_set():
         try:
             if directory is not None:
                 await run_in_threadpool(cleanup_deleted_document, store, directory)
-            if await process_one(store, directory, image_reader):
+            if await process_one(store, directory, image_reader, vector):
                 continue
         except MySQLError as exc:
             logger.warning("Document queue database error %s", exc.args[0])

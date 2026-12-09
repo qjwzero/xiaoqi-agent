@@ -58,6 +58,7 @@ class Evidence:
     kind: str = "general"
     project_name: str | None = None
     image_id: str | None = None
+    vector_requested: bool = False
 
 
 class AspectEvidence(BaseModel):
@@ -119,6 +120,7 @@ def tokenize(text: str) -> list[str]:
 
 class SearchIndex:
     def __init__(self, evidence: list[Evidence]):
+        self.by_id = {item.id: item for item in evidence}
         self.rows = [(item, Counter(tokenize(f"{item.title} {item.section} {item.excerpt}"))) for item in evidence]
         self.average_length = max(1, sum(count.total() for _, count in self.rows) / max(1, len(self.rows)))
         self.frequency = Counter(term for _, count in self.rows for term in count)
@@ -126,16 +128,11 @@ class SearchIndex:
     def search(self, question: str, intent: str = "mixed", project: str | None = None) -> list[Evidence]:
         terms = set(tokenize(question))
         project_key = project.casefold() if project else None
-        known_project = project_key and any(
-            item.project_name and item.project_name.casefold() == project_key for item, _ in self.rows
-        )
         ranked = []
         for item, count in self.rows:
-            if intent == "project" and item.kind != "project":
+            if not matches_scope(item, intent, project_key):
                 continue
             same_project = bool(project_key and item.project_name and item.project_name.casefold() == project_key)
-            if known_project and item.kind == "project" and not same_project:
-                continue
             length_norm = 1.2 * (0.25 + 0.75 * count.total() / self.average_length)
             score = 0.0
             for term in terms.intersection(count):
@@ -145,6 +142,14 @@ class SearchIndex:
             if score > 0:
                 ranked.append((same_project, score, item))
         return [item for _, _, item in sorted(ranked, key=lambda row: row[:2], reverse=True)[:5]]
+
+
+def matches_scope(item: Evidence, intent: str, project: str | None) -> bool:
+    if item.kind == "resume":
+        return False
+    if item.kind != "project":
+        return intent != "project"
+    return not project or (item.project_name or "").casefold() == project.casefold()
 
 
 class LibraryIndex:
@@ -161,16 +166,57 @@ class LibraryIndex:
             if version != self.version:
                 cur.execute(f"""
                     {FOLDER_VISIBILITY}
-                    SELECT e.id, e.title, e.section, e.excerpt, e.document_id, d.kind, d.project_name, i.id AS image_id
+                    SELECT e.id, e.title, e.section, e.excerpt, e.document_id, d.kind, d.project_name, i.id AS image_id,
+                           d.vector_requested
                     FROM evidence_chunks e JOIN document d ON d.id = e.document_id
                     LEFT JOIN evidence_image i ON i.evidence_id = e.id
                     LEFT JOIN folder_visibility f ON f.id = d.folder_id
-                    WHERE {SEARCHABLE_DOCUMENT}
+                    WHERE d.kind <> 'resume' AND {SEARCHABLE_DOCUMENT}
                     ORDER BY d.created_at, d.id, e.ordinal, e.id
                 """)
                 self.index = SearchIndex([Evidence(**row) for row in cur.fetchall()])
                 self.version = version
             return self.index
+
+    def active_document_leases(self) -> set[str]:
+        with self.database.transaction() as cur:
+            cur.execute("""
+                SELECT lease_token FROM document
+                WHERE status IN ('processing', 'image_processing', 'edit_processing', 'parse_processing')
+                AND lease_until > UTC_TIMESTAMP(6) AND lease_token IS NOT NULL
+            """)
+            return {row["lease_token"] for row in cur.fetchall()}
+
+    def has_public_resume(self) -> bool:
+        with self.database.transaction() as cur:
+            cur.execute(f"""
+                {FOLDER_VISIBILITY}
+                SELECT 1 FROM document d LEFT JOIN folder_visibility f ON f.id = d.folder_id
+                WHERE d.kind = 'resume' AND {SEARCHABLE_DOCUMENT} LIMIT 1
+            """)
+            return cur.fetchone() is not None
+
+    def resume_evidence(self, ids: tuple[str, ...] | None = None) -> list[Evidence]:
+        if ids == ():
+            return []
+        restriction = "AND e.id IN %s" if ids is not None else ""
+        with self.database.transaction() as cur:
+            cur.execute(f"""
+                {FOLDER_VISIBILITY}
+                SELECT e.id, e.title, e.section, e.excerpt, e.document_id, d.kind, i.id AS image_id
+                FROM evidence_chunks e JOIN document d ON d.id = e.document_id
+                LEFT JOIN evidence_image i ON i.evidence_id = e.id
+                LEFT JOIN folder_visibility f ON f.id = d.folder_id
+                WHERE d.kind = 'resume' AND {SEARCHABLE_DOCUMENT} {restriction}
+                ORDER BY d.created_at DESC, d.id, e.ordinal, e.id
+            """, (ids,) if ids is not None else None)
+            return [Evidence(**row) for row in cur.fetchall()]
+
+    def cached_vectors(self, evidence_ids: tuple[str, ...]) -> dict:
+        with self.database.transaction() as cur:
+            cur.execute("SELECT evidence_id, point_id, content FROM evidence_vector WHERE evidence_id IN %s",
+                        (evidence_ids,))
+            return {row["evidence_id"]: row for row in cur.fetchall()}
 
     def visible(self, candidates: list[Evidence]) -> list[Evidence]:
         if not candidates:

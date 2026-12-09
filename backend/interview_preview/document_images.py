@@ -19,9 +19,6 @@ from .visibility import FOLDER_VISIBILITY, SEARCHABLE_DOCUMENT
 
 
 router = APIRouter(prefix="/api/evidence-images")
-MAX_IMAGE_BYTES = 3 * 1024 * 1024
-MAX_IMAGES_PER_DOCUMENT = 4
-IMAGE_TIMEOUT = 18
 YUQUE_CDN = "cdn.nlark.com"
 MARKDOWN_IMAGE = re.compile(
     r"(?P<code>`+)[^\n]*?(?P=code)(?!`)"
@@ -46,7 +43,7 @@ class ImageInputError(ValueError):
 class ImageDescription(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1500)]
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class ImageTag(HTMLParser):
@@ -107,14 +104,12 @@ class ImageReader:
             allowed = False
         if not allowed:
             raise ImageInputError("仅支持语雀 CDN 的 HTTPS 图片。")
-        data = bytearray()
         async with self.http.stream("GET", url, follow_redirects=False) as response:
             response.raise_for_status()
             media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
-            async for chunk in response.aiter_bytes():
-                if len(data) + len(chunk) > MAX_IMAGE_BYTES:
-                    raise ImageInputError("图片超过 3 MB。")
-                data.extend(chunk)
+            if media_type not in ("image/png", "image/jpeg", "image/webp"):
+                raise ImageInputError("图片格式须为 PNG、JPEG 或 WebP。")
+            data = await response.aread()
         if media_type == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
             pass
         elif media_type == "image/jpeg" and data.startswith(b"\xff\xd8\xff"):
@@ -125,7 +120,7 @@ class ImageReader:
             raise ImageInputError("图片格式须为 PNG、JPEG 或 WebP。")
         image = f"data:{media_type};base64," + base64.b64encode(data).decode("ascii")
         description = await self.model.json(ImageDescription, IMAGE_PROMPT, "识别这张图片。", image_url=image)
-        return ImageEvidence(media_type, bytes(data), description)
+        return ImageEvidence(media_type, data, description)
 
 
 @router.get("/{image_id}")

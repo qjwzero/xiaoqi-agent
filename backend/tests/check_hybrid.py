@@ -33,7 +33,7 @@ async def run():
     intent = Intent.model_validate({"intent": "technical", "query": "缓存问题", "keywords": terms})
     assert intent.keywords == terms[:5]
     doc, excluded = str(uuid4()), str(uuid4())
-    note = Evidence("cache:1", "缓存击穿", "互斥锁", "热点缓存失效时用互斥锁限制回源。", doc)
+    note = Evidence("cache:1", "缓存击穿", "互斥锁", "热点缓存失效时用互斥锁限制回源。", doc, vector_requested=True)
     other = Evidence("other:1", "缓存击穿索引", "案例", "缓存击穿备用说明。", excluded)
     library = Library(note, other)
     embedded = []
@@ -72,7 +72,7 @@ async def run():
             raise AssertionError(path)
         return httpx.Response(200, json={"result": True})
 
-    settings = VectorSettings("http://qdrant:6333", "dev_test", "fake-qdrant", "fake-embedding", frozenset({doc}))
+    settings = VectorSettings("http://qdrant:6333", "dev_test", "fake-qdrant", "fake-embedding")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         vector = VectorSearch(settings, http)
         assert await vector.sync(library, library.current())
@@ -89,7 +89,7 @@ async def run():
         assert fallback.merged() == both.keyword
         offline = False
 
-        edited = Evidence(note.id, note.title, note.section, "热键重建时只允许一个请求更新。", doc)
+        edited = Evidence(note.id, note.title, note.section, "热键重建时只允许一个请求更新。", doc, vector_requested=True)
         library.index = SearchIndex([edited, other])
         assert not (await recall(library, "大量同类流量涌向持久层", vector=vector)).vector
         assert await vector.sync(library, library.current())
@@ -98,7 +98,10 @@ async def run():
         assert await vector.sync(library, library.current())
         assert not points
         assert not (await recall(library, "缓存击穿", "project", "未收录项目", vector=vector)).merged()
-    print("Hybrid recall, RRF, allowlist, embedding fallback, and stale-point cleanup passed.")
+        await vector.upsert([other], [[0.25, 0.75]])
+        assert await vector.sync(library, library.current())
+        assert (await recall(library, "大量同类流量涌向持久层", vector=vector)).vector == [other]
+    print("Hybrid recall, RRF, manual indexing scope, legacy points, embedding fallback, and stale-point cleanup passed.")
 
 
 if __name__ == "__main__":

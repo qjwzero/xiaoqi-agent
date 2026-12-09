@@ -1,4 +1,4 @@
-"""Optional semantic recall over a Qdrant replica of approved public evidence."""
+"""Semantic recall over a Qdrant replica of indexed public evidence."""
 
 import asyncio
 import logging
@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from struct import iter_unpack, pack
 from urllib.parse import urlsplit
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from fastapi.concurrency import run_in_threadpool
@@ -34,20 +34,18 @@ class VectorSettings:
     collection: str
     qdrant_key: str = field(repr=False)
     embedding_key: str = field(repr=False)
-    document_ids: frozenset[str] | None
     embedding_base: str = DEFAULT_EMBEDDING_BASE
     model: str = "qwen3-vl-embedding"
 
     @classmethod
     def from_env(cls):
-        scope = first_env("VECTOR_DOCUMENT_IDS")
-        if not scope:
+        qdrant_key = first_env("QDRANT_API_KEY")
+        embedding_key = first_env("DASHSCOPE_API_KEY")
+        if not qdrant_key and not embedding_key:
             return None
         qdrant_url = first_env("QDRANT_URL").rstrip("/")
         embedding_base = first_env("EMBEDDING_BASE_URL", default=DEFAULT_EMBEDDING_BASE).rstrip("/")
         collection = first_env("QDRANT_COLLECTION")
-        qdrant_key = first_env("QDRANT_API_KEY")
-        embedding_key = first_env("DASHSCOPE_API_KEY")
         for value, schemes in ((qdrant_url, {"http", "https"}), (embedding_base, {"https"})):
             url = urlsplit(value)
             if url.scheme not in schemes or not url.hostname or url.username or url.password or url.query or url.fragment:
@@ -56,15 +54,8 @@ class VectorSettings:
             raise ValueError("请配置独立的 QDRANT_COLLECTION、QDRANT_API_KEY 和 DASHSCOPE_API_KEY。")
         return cls(
             qdrant_url, collection, qdrant_key, embedding_key,
-            None if scope == "*" else frozenset(str(UUID(item.strip())) for item in scope.split(",")),
             embedding_base, first_env("EMBEDDING_MODEL", default="qwen3-vl-embedding"),
         )
-
-    def includes(self, item: Evidence) -> bool:
-        return item.kind != "resume" and (item.vector_requested or self.approves_document(item.document_id))
-
-    def approves_document(self, document_id: str | None) -> bool:
-        return self.document_ids is None or document_id in self.document_ids
 
 
 @dataclass
@@ -124,7 +115,7 @@ class VectorSearch:
         return response.json()["result"]
 
     async def search(self, index: SearchIndex, question: str, intent: str, project: str | None) -> list[Evidence]:
-        if not any(self.settings.includes(item) and matches_scope(item, intent, project) for item in index.by_id.values()):
+        if not any(item.kind != "resume" and matches_scope(item, intent, project) for item in index.by_id.values()):
             return []
         where: dict = {}
         project_filter = {"key": "kind", "match": {"value": "project"}}
@@ -143,7 +134,7 @@ class VectorSearch:
         found: list[Evidence] = []
         for hit in hits or []:
             item = index.by_id.get((hit.get("payload") or {}).get("chunk_id"))
-            if (item and self.settings.includes(item) and matches_scope(item, intent, project)
+            if (item and item.kind != "resume" and matches_scope(item, intent, project)
                     and self.point_id(item) == hit["id"]):
                 found.append(item)
                 if len(found) == 5:
@@ -189,7 +180,7 @@ class VectorSearch:
         return cache
 
     async def sync(self, library: LibraryIndex, snapshot: SearchIndex) -> bool:
-        desired = {self.point_id(item): item for item in snapshot.by_id.values() if self.settings.includes(item)}
+        current = {self.point_id(item): item for item in snapshot.by_id.values() if item.kind != "resume"}
         collection = await self.qdrant("GET", missing_ok=True)
         existing: dict[str, str | None] = {}
         if collection is not None:
@@ -207,10 +198,11 @@ class VectorSearch:
         active_leases = await run_in_threadpool(library.active_document_leases)
         if await run_in_threadpool(library.current) is not snapshot:
             return False
-        stale = sorted(point for point, lease in existing.items() if point not in desired and lease not in active_leases)
+        # Keep valid points created before the manual vectorization workflow.
+        stale = sorted(point for point, lease in existing.items() if point not in current and lease not in active_leases)
         for start in range(0, len(stale), 256):
             await self.qdrant("POST", "/points/delete?wait=true", {"points": stale[start:start + 256]})
-        missing = [item for key, item in desired.items() if key not in existing]
+        missing = [item for key, item in current.items() if item.vector_requested and key not in existing]
         batch = await run_in_threadpool(library.visible, missing[:SYNC_BATCH])
         if not batch:
             return not missing

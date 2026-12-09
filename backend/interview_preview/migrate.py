@@ -261,6 +261,23 @@ def migrate_document_processing(cur) -> bool:
     return True
 
 
+def migrate_manual_vectorization(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 13")
+    if cur.fetchone():
+        return False
+    cur.execute("""
+        SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'document' AND COLUMN_NAME = 'vector_status'
+    """)
+    if not cur.fetchone():
+        cur.execute("""
+            ALTER TABLE document ADD COLUMN vector_status VARCHAR(12), ADD COLUMN vector_error VARCHAR(255),
+            ADD INDEX document_vectorization (vector_status, status, created_at)
+        """)
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (13)")
+    return True
+
+
 def migrate(database: Database, initial_password: str | None) -> bool:
     with database.transaction() as cur:
         cur.execute("SELECT GET_LOCK(CONCAT('interview_migrate_', MD5(DATABASE())), 15) AS acquired")
@@ -280,9 +297,10 @@ def migrate(database: Database, initial_password: str | None) -> bool:
             updated_sample_types = migrate_sample_markdown_types(cur)
             updated_delete_name = migrate_document_delete_name(cur)
             updated_processing = migrate_document_processing(cur)
+            updated_vectorization = migrate_manual_vectorization(cur)
             return any((updated_folders, updated_accounts, updated_library, updated_guest_quota,
                         updated_storage, updated_images, updated_delete_permission, updated_sample_types,
-                        updated_delete_name, updated_processing))
+                        updated_delete_name, updated_processing, updated_vectorization))
         if not initial_password or not 12 <= len(initial_password) <= 128:
             raise RuntimeError("首次迁移请配置 12–128 个字符的 ADMIN_BOOTSTRAP_PASSWORD。")
         cur.execute("""
@@ -336,6 +354,7 @@ def migrate(database: Database, initial_password: str | None) -> bool:
         migrate_sample_markdown_types(cur)
         migrate_document_delete_name(cur)
         migrate_document_processing(cur)
+        migrate_manual_vectorization(cur)
     return True
 
 

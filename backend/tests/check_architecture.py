@@ -28,6 +28,7 @@ from interview_preview.main import create_app
 from interview_preview.migrate import migrate
 from interview_preview.resume import compose_resume
 from interview_preview.retrieval import Evidence, load_samples
+from interview_preview.visibility import invalidate_index
 
 
 OOP_QUESTION = "什么是封装继承多态"
@@ -146,13 +147,13 @@ def provider_mock():
     return httpx.MockTransport(respond)
 
 
-def wait_document(client, folder, document, expected):
+def wait_document(client, folder, document, expected, *, field="status"):
     for _ in range(25):
         rows = checked(client.get("/api/documents", params={"folder_id": folder} if folder else None))
         found = next(row for row in rows if row["id"] == document)
-        if found["status"] == expected:
+        if found[field] == expected:
             return found
-        assert found["status"] in ("pending", "processing"), found
+        assert found[field] in ("pending", "processing"), found
         time.sleep(0.25)
     raise AssertionError(f"Expected {expected} document status")
 
@@ -410,6 +411,7 @@ def check_async_hybrid_upload(db, settings, password):
     release = False
     embedding_started = False
     created = False
+    fail_manual = True
 
     async def vector_provider(request):
         nonlocal embedding_started, created
@@ -417,6 +419,8 @@ def check_async_hybrid_upload(db, settings, password):
         if "multimodal-embedding" in path:
             text = json.loads(request.content)["input"]["contents"][0]["text"]
             if "embeddingfailureprobe" in text:
+                return httpx.Response(503)
+            if fail_manual and "manualvectorprobe" in text:
                 return httpx.Response(503)
             if "embeddingtimeoutprobe" in text:
                 await asyncio.sleep(20)
@@ -439,7 +443,7 @@ def check_async_hybrid_upload(db, settings, password):
             raise AssertionError(path)
         return httpx.Response(200, json={"result": True})
 
-    env = {"VECTOR_DOCUMENT_IDS": str(uuid4()), "QDRANT_URL": "http://qdrant:6333",
+    env = {"QDRANT_URL": "http://qdrant:6333",
            "QDRANT_COLLECTION": "async_test", "QDRANT_API_KEY": "test-qdrant", "DASHSCOPE_API_KEY": "test-embedding"}
     with (
         patch.dict(os.environ, env),
@@ -477,6 +481,46 @@ def check_async_hybrid_upload(db, settings, password):
         with patch("interview_preview.library.DOCUMENT_TIMEOUT_SECONDS", 1):
             delayed = upload("embeddingtimeoutprobe")
             assert "30 分钟" in wait_document(client, folder, delayed, "failed")["error"]
+
+        legacy = str(uuid4())
+        chunk_id = f"{legacy}:1"
+        with db.transaction() as cur:
+            cur.execute("""
+                INSERT INTO document (id, folder_id, filename, file_type, status)
+                VALUES (%s, %s, 'Existing note.md', 'md', 'ready')
+            """, (legacy, folder))
+            cur.execute("""
+                INSERT INTO evidence_chunks (id, title, section, excerpt, document_id, ordinal)
+                VALUES (%s, 'Existing note', '正文', 'manualvectorprobe', %s, 1)
+            """, (chunk_id, legacy))
+            invalidate_index(cur)
+        assert wait_document(client, folder, legacy, "ready")["can_vectorize"]
+        assert all(point["payload"]["chunk_id"] != chunk_id for point in points.values())
+        vectorize_path = f"/api/documents/{legacy}/vectorize"
+        checked(client.post(vectorize_path), 202)
+        row = wait_document(client, folder, legacy, "failed", field="vector_status")
+        assert row["status"] == "ready" and row["can_vectorize"] and row["vector_error"]
+
+        fail_manual = False
+        release = False
+        checked(client.post(vectorize_path), 202)
+        row = wait_document(client, folder, legacy, "processing", field="vector_status")
+        assert row["status"] == "ready" and not row["can_vectorize"]
+        assert client.post(vectorize_path).status_code == 409
+        index = client.app.state.library_index
+        assert any(item.id == chunk_id for item in index.current().search("manualvectorprobe"))
+        release = True
+        row = wait_document(client, folder, legacy, None, field="vector_status")
+        assert row["status"] == "ready" and not row["can_vectorize"] and not row["vector_error"]
+        assert client.post(vectorize_path).status_code == 409
+        with db.transaction() as cur:
+            cur.execute("SELECT point_id FROM evidence_vector WHERE evidence_id = %s", (chunk_id,))
+            point = cur.fetchone()["point_id"]
+        for _ in range(40):
+            if point in points:
+                break
+            time.sleep(0.25)
+        assert points[point]["payload"]["chunk_id"] == chunk_id
 
 
 def check_image_evidence(db, settings, password):
@@ -738,8 +782,9 @@ def run():
         cur.execute("DROP TABLE evidence_image")
         cur.execute("ALTER TABLE document DROP COLUMN analyze_images")
         cur.execute("DROP TABLE evidence_vector")
+        cur.execute("ALTER TABLE document DROP INDEX document_vectorization, DROP COLUMN vector_status, DROP COLUMN vector_error")
         cur.execute("ALTER TABLE document DROP COLUMN vector_requested")
-        cur.execute("DELETE FROM schema_migrations WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11, 12)")
+        cur.execute("DELETE FROM schema_migrations WHERE version >= 3")
         cur.execute("UPDATE document SET file_type = 'legacy' WHERE file_type = 'md'")
         cur.execute("""
             INSERT INTO document (id, filename, file_type, status) VALUES (%s, 'Old private note', 'md', 'ready')

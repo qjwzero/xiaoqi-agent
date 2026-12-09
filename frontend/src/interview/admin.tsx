@@ -10,6 +10,9 @@ type DocumentRow = {
   kind: DocumentKind
   project_name: string | null
   status: 'pending' | 'processing' | 'ready' | 'failed'
+  vector_status: 'pending' | 'processing' | 'failed' | null
+  vector_error: string | null
+  can_vectorize: boolean
   published: boolean
   visibility: Visibility
   is_public: boolean
@@ -25,6 +28,7 @@ type Resource = { code: string; name: string }
 const documentStatuses: Record<DocumentRow['status'], string> = {
   pending: '解析中 · 排队', processing: '解析中', ready: '就绪', failed: '解析失败',
 }
+const vectorStatuses = { pending: '向量化排队中', processing: '向量化处理中', failed: '向量化失败' }
 
 function VisibilitySelect({ label, value, disabled, onChange }: {
   label: string; value: Visibility; disabled: boolean; onChange: (value: Visibility) => void
@@ -382,8 +386,10 @@ function Library({ permissions }: { permissions: string[] }) {
             {' · '}{doc.is_public ? '公开' : '私有'}
             {' · '}{documentKindLabels[doc.kind]}
             {doc.kind === 'project' && doc.project_name && ` · ${doc.project_name}`}
+            {doc.vector_status && ` · ${vectorStatuses[doc.vector_status]}`}
           </p>
-            {doc.error && <p className="document-error">{doc.error}</p>}</div>
+            {doc.error && <p className="document-error">{doc.error}</p>}
+            {doc.vector_error && <p className="document-error">{doc.vector_error}</p>}</div>
           <div className="row library-options">
             {can('document:publish') && <VisibilitySelect label={`${doc.filename}的公开范围`} value={doc.visibility}
               disabled={pending} onChange={visibility => {
@@ -396,6 +402,8 @@ function Library({ permissions }: { permissions: string[] }) {
               onClick={() => setCategory(doc)}>修改分类</button>}
             {doc.status === 'failed' && can('document:upload') && <button className="secondary" disabled={pending}
               onClick={() => void action(() => api(`/documents/${doc.id}/retry`, json('POST')), '已提交重试。')}>重试</button>}
+            {doc.can_vectorize && can('document:edit') && <button type="button" className="secondary" disabled={pending}
+              onClick={() => void action(() => api(`/documents/${doc.id}/vectorize`, json('POST')), '已提交向量化任务。')}>重新向量化</button>}
             {can('document:delete') && (deleteTarget === doc.id
               ? <div className="stack mini-form" role="group" aria-label={`确认删除 ${doc.filename}`}>
                 <p>删除后，文档、检索片段和关联图片将无法恢复。</p>

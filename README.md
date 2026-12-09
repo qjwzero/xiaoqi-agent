@@ -14,7 +14,7 @@ python -m pip install -r requirements.txt
 
 默认使用旧数据治理 Agent 的配置，接口为 `https://api.deepseek.com/chat/completions`，模型为 `deepseek-flash`。本机已有 `SPRING_AI_OPENAI_API_KEY` 时可直接复用。否则，把 `backend/.env.example` 复制为 `backend/.env`，在其中填入 `DEEPSEEK_API_KEY`。如需覆盖已有的密钥，可为本服务配置 `AGENT_API_KEY`。密钥只由后端读取，`.env` 已加入忽略规则。
 
-本地后端通过 SSH 转发 `127.0.0.1:13316` 连接腾讯云 MySQL 的 `website-dev`，和线上 dev 共用开发数据。在 `backend/.env` 纳入 `backend/.env.example` 的开发配置并填写本地 dev 数据库账号密码。首次迁移还需配置 `ADMIN_BOOTSTRAP_PASSWORD` 初始化 `admin`，首次登录需修改初始密码。从 `backend` 使用仅对 `website-dev` 有建表和改表权限的账号执行迁移，可设置 `MYSQL_MIGRATION_USER` 与 `MYSQL_MIGRATION_PASSWORD` 临时覆盖应用账号。新版需要迁移至版本 12。数据库已完成迁移时可直接启动本地后端。
+本地后端通过 SSH 转发 `127.0.0.1:13316` 连接腾讯云 MySQL 的 `website-dev`，和线上 dev 共用开发数据。在 `backend/.env` 纳入 `backend/.env.example` 的开发配置并填写本地 dev 数据库账号密码。首次迁移还需配置 `ADMIN_BOOTSTRAP_PASSWORD` 初始化 `admin`，首次登录需修改初始密码。从 `backend` 使用仅对 `website-dev` 有建表和改表权限的账号执行迁移，可设置 `MYSQL_MIGRATION_USER` 与 `MYSQL_MIGRATION_PASSWORD` 临时覆盖应用账号。新版需要迁移至版本 13。数据库已完成迁移时可直接启动本地后端。
 
 ```sh
 python -m interview_preview.migrate
@@ -103,6 +103,8 @@ curl -fsS http://127.0.0.1:8080/health
 
 在服务器用单独目录和 Compose 项目名 `interview-dev`。放入该版本的 `compose.yaml`、`compose.mysql.yaml`、`compose.dev.yaml`，并把 `deploy/dev.env.example` 复制为该目录的 `.env`。从包含共享原件存储的 develop 构建摘要填写 `IMAGE_TAG` 和现有 DeepSeek 密钥。
 
+填好 `QDRANT_URL`、`QDRANT_COLLECTION`、`QDRANT_API_KEY` 和 `DASHSCOPE_API_KEY` 后，后端启动时会启用向量功能。新上传的非简历文档自动生成向量。对已有片段和缺少向量的历史文档，在资料管理页点击「重新向量化」。任务期间可继续通过 BM25 检索已公开的文档。
+
 首次部署时，把现有 `mysql` 容器接入全局共享网络 `shared-services`。dev 使用容器名 `mysql` 访问数据库。
 
 ```sh
@@ -120,7 +122,7 @@ CREATE USER 'interview_qa_dev'@'<Docker 网络 CIDR>' IDENTIFIED BY '<dev 密码
 GRANT SELECT, INSERT, UPDATE, DELETE ON `website-dev`.* TO 'interview_qa_dev'@'<Docker 网络 CIDR>';
 ```
 
-部署命令使用 dev 项目名和三份 Compose 文件。共享库已达到版本 12 时，拉取镜像后直接启动。
+部署命令使用 dev 项目名和三份 Compose 文件。共享库已达到版本 13 时，拉取镜像后直接启动。
 
 ```sh
 docker login ccr.ccs.tencentyun.com
@@ -129,7 +131,7 @@ docker compose -p interview-dev -f compose.yaml -f compose.mysql.yaml -f compose
 curl -fsS http://127.0.0.1:8081/health
 ```
 
-如果 `website-dev` 尚未迁移到版本 12，在拉取镜像后、启动前运行下面的命令。使用有该库 DDL 权限的账号通过 `MYSQL_MIGRATION_USER` 和 `MYSQL_MIGRATION_PASSWORD` 临时授权。空库首次初始化需要 `ADMIN_BOOTSTRAP_PASSWORD`。
+如果 `website-dev` 尚未迁移到版本 13，在拉取镜像后、启动前运行下面的命令。使用有该库 DDL 权限的账号通过 `MYSQL_MIGRATION_USER` 和 `MYSQL_MIGRATION_PASSWORD` 临时授权。空库首次初始化需要 `ADMIN_BOOTSTRAP_PASSWORD`。
 
 ```sh
 docker compose -p interview-dev -f compose.yaml -f compose.mysql.yaml -f compose.dev.yaml run --rm --no-deps \

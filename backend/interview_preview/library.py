@@ -56,6 +56,14 @@ DOCUMENT_FIELDS = (
     "ELSE d.status END AS status, d.visibility, d.error, d.created_at"
 )
 EDITABLE_MARKDOWN = "d.file_type = 'md' AND (d.markdown_draft IS NOT NULL OR d.storage_key IS NOT NULL)"
+CAN_VECTORIZE = """
+    d.status = 'ready' AND d.kind <> 'resume' AND (d.markdown_draft IS NULL OR d.published = TRUE)
+    AND (d.vector_status IS NULL OR d.vector_status = 'failed')
+    AND EXISTS (
+        SELECT 1 FROM evidence_chunks e LEFT JOIN evidence_vector v ON v.evidence_id = e.id
+        WHERE e.document_id = d.id AND v.evidence_id IS NULL
+    )
+"""
 Filename = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 DocumentKind = Literal["general", "technical", "project", "resume"]
 
@@ -262,19 +270,21 @@ def delete_folder(folder_id: UUID, principal: Principal = Depends(require("folde
 
 
 @router.get("/documents", dependencies=[Depends(require("library:read"))])
-def documents(folder_id: UUID | None = None, store: Database = Depends(database)):
+def documents(request: Request, folder_id: UUID | None = None, store: Database = Depends(database)):
+    vector_enabled = request.app.state.vector_search is not None
     with store.transaction() as cur:
         cur.execute(f"""
             {FOLDER_VISIBILITY}
             SELECT {DOCUMENT_FIELDS}, {DOCUMENT_VISIBILITY} AS is_public,
                    ({EDITABLE_MARKDOWN}) AS editable, d.storage_key IS NOT NULL AS uploaded,
+                   d.vector_status, d.vector_error, (%s AND {CAN_VECTORIZE}) AS can_vectorize,
                    NOT (BINARY d.markdown_draft <=> BINARY d.markdown_published) AS has_draft,
                    IF(d.markdown_draft IS NULL, d.status = 'ready' AND {DOCUMENT_VISIBILITY}, d.published) AS published
             FROM document d LEFT JOIN folder_visibility f ON f.id = d.folder_id
             WHERE d.folder_id <=> %s AND d.status <> 'deleting' ORDER BY d.created_at DESC, d.id
-        """, (str(folder_id) if folder_id else None,))
-        return [{**row, **{key: bool(row[key]) for key in ("published", "is_public", "editable", "has_draft", "uploaded")}}
-                for row in cur.fetchall()]
+        """, (vector_enabled, str(folder_id) if folder_id else None))
+        flags = ("published", "is_public", "editable", "has_draft", "uploaded", "can_vectorize")
+        return [{**row, **{key: bool(row[key]) for key in flags}} for row in cur.fetchall()]
 
 
 def save_upload(store: Database, path: Path | None, filename: str, extension: str, data: bytes,
@@ -442,7 +452,9 @@ def set_document_category(document_id: UUID, payload: DocumentCategory, store: D
         raise HTTPException(422, "项目资料需要填写项目名称。")
     identifier = str(document_id)
     with store.transaction() as cur:
-        cur.execute("SELECT status FROM document WHERE id = %s AND status <> 'deleting' FOR UPDATE", (identifier,))
+        cur.execute("""
+            SELECT status, vector_status FROM document WHERE id = %s AND status <> 'deleting' FOR UPDATE
+        """, (identifier,))
         doc = cur.fetchone()
         if not doc:
             raise HTTPException(404, "资料不存在。")
@@ -452,6 +464,11 @@ def set_document_category(document_id: UUID, payload: DocumentCategory, store: D
                     (payload.kind, project, identifier))
         if cur.rowcount:
             invalidate_index(cur)
+        if payload.kind == "resume" and doc["vector_status"] is not None:
+            cur.execute("""
+                UPDATE document SET vector_status = NULL, vector_error = NULL, lease_token = NULL, lease_until = NULL
+                WHERE id = %s
+            """, (identifier,))
     return {"id": identifier, "kind": payload.kind, "project_name": project}
 
 
@@ -516,7 +533,8 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate, request: Request,
         if payload.publish:
             lock_folder_tree(cur)
         cur.execute(f"""
-            SELECT filename, folder_id, visibility, published, markdown_revision, storage_key, kind, vector_requested
+            SELECT filename, folder_id, visibility, published, markdown_revision, storage_key, kind,
+                   vector_requested, vector_status
             FROM document d WHERE d.id = %s AND d.status <> 'deleting' AND {EDITABLE_MARKDOWN} FOR UPDATE
         """, (identifier,))
         doc = cur.fetchone()
@@ -535,9 +553,9 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate, request: Request,
         """, (payload.body, revision, len(data), hashlib.sha256(data).hexdigest(), identifier))
         queued = False
         if payload.publish:
-            vector = request.app.state.vector_search
-            vector_requested = doc["kind"] != "resume" and (
-                doc["vector_requested"] or (vector is not None and vector.settings.approves_document(identifier))
+            vector_requested = request.app.state.vector_search is not None and doc["kind"] != "resume" and (
+                doc["vector_requested"] or doc["vector_status"] in ("pending", "processing")
+                or (not uploaded and not doc["published"])
             )
             try:
                 chunks, refs = parse_markdown(payload.body, doc["filename"])
@@ -555,7 +573,7 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate, request: Request,
             cur.execute("""
                 UPDATE document SET markdown_published = %s, published = TRUE, visibility = %s, status = %s,
                   analyze_images = analyze_images OR %s, vector_requested = %s,
-                  error = NULL, lease_token = NULL, lease_until = NULL
+                  error = NULL, vector_status = NULL, vector_error = NULL, lease_token = NULL, lease_until = NULL
                 WHERE id = %s
             """, (payload.body, visibility, "parse_pending" if queued else "ready",
                   analyze_images, vector_requested, identifier))
@@ -578,6 +596,21 @@ def retry(document_id: UUID, store: Database = Depends(database)):
         if not cur.rowcount:
             raise HTTPException(409, "只有解析失败的文档可以重试。")
     return {"id": str(document_id), "status": "pending"}
+
+
+@router.post("/documents/{document_id}/vectorize", status_code=202,
+             dependencies=[Depends(require("document:edit"))])
+def vectorize_document(document_id: UUID, request: Request, store: Database = Depends(database)):
+    if request.app.state.vector_search is None:
+        raise HTTPException(503, "请先配置向量服务。")
+    with store.transaction() as cur:
+        cur.execute(f"""
+            UPDATE document d SET d.vector_status = 'pending', d.vector_error = NULL
+            WHERE d.id = %s AND {CAN_VECTORIZE}
+        """, (str(document_id),))
+        if not cur.rowcount:
+            raise HTTPException(409, "此文档当前无需向量化，或已在处理中。")
+    return {"id": str(document_id), "vector_status": "pending"}
 
 
 def markdown_blocks(text: str, filename: str):
@@ -881,6 +914,90 @@ async def process_one(
     return True
 
 
+def claim_vectorization(store: Database) -> dict | None:
+    with store.transaction() as cur:
+        cur.execute("""
+            UPDATE document SET vector_status = 'failed', vector_error = %s, lease_token = NULL, lease_until = NULL
+            WHERE vector_status = 'processing' AND status = 'ready' AND lease_until <= UTC_TIMESTAMP(6)
+        """, ("向量化超时，请重试。",))
+        cur.execute("""
+            SELECT id, kind, project_name FROM document
+            WHERE status = 'ready' AND vector_status = 'pending' AND kind <> 'resume'
+            ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+        """)
+        doc = cur.fetchone()
+        if not doc:
+            return None
+        lease = str(uuid4())
+        cur.execute("""
+            UPDATE document SET vector_status = 'processing', lease_token = %s,
+                   lease_until = UTC_TIMESTAMP(6) + INTERVAL %s SECOND WHERE id = %s
+        """, (lease, DOCUMENT_TIMEOUT_SECONDS, doc["id"]))
+        return {**doc, "lease": lease}
+
+
+def vectorization_evidence(store: Database, doc: dict) -> list[Evidence]:
+    with store.transaction() as cur:
+        cur.execute("""
+            SELECT id, title, section, excerpt, document_id FROM evidence_chunks
+            WHERE document_id = %s ORDER BY ordinal, id
+        """, (doc["id"],))
+        return [Evidence(**row, kind=doc["kind"], project_name=doc["project_name"]) for row in cur.fetchall()]
+
+
+def finish_vectorization(store: Database, doc: dict, cache: list[tuple[str, str, bytes]], error: str | None):
+    with store.transaction() as cur:
+        cur.execute("""
+            SELECT kind, project_name, lease_until <= UTC_TIMESTAMP(6) AS expired FROM document
+            WHERE id = %s AND status = 'ready' AND vector_status = 'processing' AND lease_token = %s FOR UPDATE
+        """, (doc["id"], doc["lease"]))
+        current = cur.fetchone()
+        if not current:
+            return
+        status = None
+        if current["kind"] == "resume":
+            cache, error = [], None
+        elif current["expired"]:
+            cache, error = [], "向量化超时，请重试。"
+        elif (current["kind"], current["project_name"]) != (doc["kind"], doc["project_name"]):
+            cache, error, status = [], None, "pending"
+        if cache:
+            cur.execute("""
+                DELETE v FROM evidence_vector v JOIN evidence_chunks e ON e.id = v.evidence_id
+                WHERE e.document_id = %s
+            """, (doc["id"],))
+            cur.executemany("INSERT INTO evidence_vector (evidence_id, point_id, content) VALUES (%s, %s, %s)", cache)
+            invalidate_index(cur)
+        cur.execute("""
+            UPDATE document SET vector_status = %s, vector_error = %s, vector_requested = vector_requested OR %s,
+                   lease_token = NULL, lease_until = NULL WHERE id = %s
+        """, ("failed" if error else status, error, bool(cache), doc["id"]))
+
+
+async def process_vectorization(store: Database, vector: VectorSearch) -> bool:
+    doc = await run_in_threadpool(claim_vectorization, store)
+    if not doc:
+        return False
+    cache, error = [], None
+    try:
+        async with asyncio.timeout(DOCUMENT_TIMEOUT_SECONDS):
+            evidence = await run_in_threadpool(vectorization_evidence, store, doc)
+            if evidence:
+                cache = await vector.prepare_document(evidence, doc["lease"], public=False)
+            else:
+                error = "文档中没有可向量化的片段。"
+    except asyncio.CancelledError:
+        await run_in_threadpool(finish_vectorization, store, doc, [], "向量化因服务停止中断，请重试。")
+        raise
+    except TimeoutError:
+        error = "向量化超时，请重试。"
+    except (*VECTOR_FAILURES, MySQLError) as exc:
+        logger.warning("Document vectorization failed for %s (%s)", doc["id"], type(exc).__name__)
+        error = "向量化失败，请查看服务配置后重试。"
+    await run_in_threadpool(finish_vectorization, store, doc, cache, error)
+    return True
+
+
 async def document_worker(store: Database, directory: Path | None, stop: asyncio.Event, image_reader: ImageReader,
                           vector: VectorSearch | None = None):
     while not stop.is_set():
@@ -888,6 +1005,8 @@ async def document_worker(store: Database, directory: Path | None, stop: asyncio
             if directory is not None:
                 await run_in_threadpool(cleanup_deleted_document, store, directory)
             if await process_one(store, directory, image_reader, vector):
+                continue
+            if vector is not None and await process_vectorization(store, vector):
                 continue
         except MySQLError as exc:
             logger.warning("Document queue database error %s", exc.args[0])

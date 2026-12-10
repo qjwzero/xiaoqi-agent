@@ -26,6 +26,8 @@ python -m interview_preview.migrate
 python -m uvicorn interview_preview.main:app --host 127.0.0.1 --port 8001
 ```
 
+在 `backend/.env` 设置 `AGENT_ENGINE=react` 并重启后端，可在登录后使用 ReAct 问答。Compose 部署时将同一变量设在部署目录的 `.env`。项目内的[面试问答 Skill](backend/interview_preview/skills/interview_qa/SKILL.md) 指导 DeepSeek 通过原生工具调用选择知识库检索、读取简历和整理回答。每轮最多搜索三次，回答前核对本轮证据的可见性和出处。`AGENT_ENGINE=langgraph` 使用预先编排的流程。
+
 另开终端，从 `frontend` 启动页面：
 
 ```sh

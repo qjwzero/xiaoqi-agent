@@ -43,9 +43,10 @@ def fragments(rows: list[Evidence]) -> list[dict]:
 
 async def compose_resume(
     model: ModelClient, library: LibraryIndex, question: str,
-    input_tokens: Callable[[str, str], int],
+    input_tokens: Callable[[str, str], int], *, evidence: list[Evidence] | None = None,
 ) -> dict:
-    evidence = await run_in_threadpool(library.resume_evidence)
+    if evidence is None:
+        evidence = await run_in_threadpool(library.resume_evidence)
     if not evidence:
         return {"status": "insufficient_evidence", "answer": "当前资料库没有可用的公开简历。", "sources": []}
 

@@ -4,7 +4,7 @@ import gzip
 import json
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal
 
 from fastapi.concurrency import run_in_threadpool
 from langgraph.graph import END, START, StateGraph
@@ -14,6 +14,7 @@ from tokenizers import Tokenizer
 
 from app.llm import ModelClient
 from .hybrid import VectorSearch, recall
+from .react import InterviewReAct, ReActFields
 from .retrieval import Evidence, EvidenceSelection, LibraryIndex, assess_evidence, compose_answer
 from .resume import compose_resume
 
@@ -81,7 +82,7 @@ class Intent(BaseModel):
         return value[:5] if isinstance(value, list) else value
 
 
-class TurnState(TypedDict, total=False):
+class TurnState(ReActFields, total=False):
     question: str
     history: list[dict]
     intent: Intent
@@ -99,24 +100,36 @@ class ConversationAgent:
         self.library = library
         self.vector = vector
         graph = StateGraph(TurnState)
+        self.use_react = model.settings.agent_engine == "react"
         graph.add_node("identify_intent", self.identify_intent)
         graph.add_node("expand_keywords", self.expand_keywords)
-        graph.add_node("recall", self.recall)
-        graph.add_node("evaluate", self.evaluate)
-        graph.add_node("compose_answer", self.compose)
-        graph.add_node("compose_resume", self.compose_resume)
         graph.add_node("clarify", self.clarify)
+        if self.use_react:
+            react = InterviewReAct(model, library, vector, self.input_tokens)
+            graph.add_node("choose_tool", react.choose)
+            graph.add_node("execute_tool", react.execute)
+            graph.add_edge("expand_keywords", "choose_tool")
+            graph.add_edge("choose_tool", "execute_tool")
+            graph.add_conditional_edges("execute_tool", lambda state: END if "result" in state else "choose_tool",
+                                        {END: END, "choose_tool": "choose_tool"})
+            resume_entry = "choose_tool"
+        else:
+            graph.add_node("recall", self.recall)
+            graph.add_node("evaluate", self.evaluate)
+            graph.add_node("compose_answer", self.compose)
+            graph.add_node("compose_resume", self.compose_resume)
+            graph.add_edge("expand_keywords", "recall")
+            graph.add_edge("recall", "evaluate")
+            graph.add_edge("evaluate", "compose_answer")
+            graph.add_edge("compose_answer", END)
+            graph.add_edge("compose_resume", END)
+            resume_entry = "compose_resume"
         graph.add_edge(START, "identify_intent")
         graph.add_conditional_edges("identify_intent", lambda state: state["intent"].intent,
-                                    {"clarify": "clarify", "resume_overview": "compose_resume",
+                                    {"clarify": "clarify", "resume_overview": resume_entry,
                                      "technical": "expand_keywords", "project": "expand_keywords",
                                      "mixed": "expand_keywords"})
         graph.add_edge("clarify", END)
-        graph.add_edge("compose_resume", END)
-        graph.add_edge("expand_keywords", "recall")
-        graph.add_edge("recall", "evaluate")
-        graph.add_edge("evaluate", "compose_answer")
-        graph.add_edge("compose_answer", END)
         self.graph = graph.compile()
 
     def intent_input_tokens(self, question: str, history: list[dict[str, str]]) -> int:
@@ -197,6 +210,6 @@ class ConversationAgent:
         with tracing_context(enabled=False):
             state = await self.graph.ainvoke(
                 {"question": question, "history": history},
-                config={"recursion_limit": 10},
+                config={"recursion_limit": 20 if self.use_react else 10},
             )
         return state["result"]

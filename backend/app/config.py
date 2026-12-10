@@ -33,8 +33,8 @@ class Settings:
             raise ValueError("AGENT_BASE_URL 必须是有效的 HTTP(S) 接口地址，不得包含认证信息、查询参数或片段。")
         if not self.model.strip() or not 1 <= self.timeout_seconds <= 600 or not 1 <= self.max_tokens <= 32768:
             raise ValueError("请检查 AGENT_MODEL、AGENT_TIMEOUT_SECONDS（1–600）和 AGENT_MAX_TOKENS（1–32768）。")
-        if self.agent_engine not in {"langgraph", "manual"}:
-            raise ValueError("AGENT_ENGINE 必须是 langgraph 或 manual。")
+        if self.agent_engine not in {"langgraph", "manual", "react"}:
+            raise ValueError("AGENT_ENGINE 必须是 langgraph、manual 或 react。")
         if self.context_window is not None and self.context_window <= self.max_tokens:
             raise ValueError("AGENT_CONTEXT_WINDOW 必须大于 AGENT_MAX_TOKENS。")
 

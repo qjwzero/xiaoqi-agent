@@ -94,7 +94,7 @@ export function GuestChat({ onLogin, onRegister, accountError }: {
   return <div className="chat-shell guest-chat-shell">
     <main className="chat-stage">
       <header className="chat-bar guest-chat-bar">
-        <h1>面试资料问答</h1>
+        <h1>{document.title}</h1>
         <nav className="row" aria-label="账号">
           <button type="button" className="quiet" onClick={onLogin}>登录</button>
           {!quota?.exhausted && <button type="button" className="secondary" onClick={onRegister}>注册</button>}

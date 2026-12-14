@@ -158,7 +158,7 @@ function App() {
     return <>
       <div className="account-background" aria-hidden="true">
         <aside><div/><div/><div/></aside>
-        <section><header>{isLibrary ? '资料管理' : '面试问答'}</header><div/><div/></section>
+        <section><header>{isLibrary ? '资料管理' : document.title}</header><div/><div/></section>
       </div>
       {loading ? <p className="account-loading" role="status">正在读取登录状态…</p>
         : <AccountDialog changing={!!access?.must_change_password} connectionError={error}
@@ -181,7 +181,7 @@ function App() {
   return <>
     <header className="site-header">
       <div className="header-inner">
-        <a className="brand" href="/">面试资料问答</a>
+        <a className="brand" href="/">{document.title}</a>
         <nav className="row" aria-label="主要导航">
           {access.resources.includes('chat:use') && <a href="/">问答</a>}
           {canManage && <a href="/library" aria-current={isLibrary ? 'page' : undefined}>资料管理</a>}
@@ -191,7 +191,7 @@ function App() {
       </div>
     </header>
     <main>
-      <h1>{isLibrary ? '资料管理' : '面试问答'}</h1>
+      <h1>{isLibrary ? '资料管理' : document.title}</h1>
       {error && <p className="error" role="alert">{error}</p>}
       {isLibrary && canManage ? <Admin access={access}/>
         : <div className="panel">{isLibrary ? '当前账号没有资料管理权限。' : '当前账号没有问答权限。'}</div>}

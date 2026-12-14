@@ -316,7 +316,7 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
   return <div className="chat-shell">
     {showSidebar && <button type="button" className="chat-sidebar-backdrop" aria-label="关闭会话列表" onClick={() => setShowSidebar(false)}/>}
     <aside id="interview-sessions" className={`chat-sidebar${showSidebar ? ' is-open' : ''}`} aria-label="会话列表">
-      <a className="chat-brand" href="/">面试资料问答</a>
+      <a className="chat-brand" href="/">{document.title}</a>
       <button type="button" className="chat-new" onClick={() => void switchSession(null)} disabled={pending}>
         <span aria-hidden="true">＋</span> 新建对话
       </button>
@@ -345,7 +345,7 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
       <header className="chat-bar">
         <button type="button" className="chat-menu" aria-controls="interview-sessions" aria-expanded={showSidebar}
           onClick={() => setShowSidebar(open => !open)}>会话</button>
-        <h1 title={current?.title}>{current?.title || '面试问答'}</h1>
+        <h1 title={current?.title}>{current?.title || document.title}</h1>
       </header>
       <div className="chat-scroll" ref={scroll} onScroll={() => {
         const viewport = scroll.current

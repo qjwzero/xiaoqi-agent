@@ -1,0 +1,18 @@
+services:
+  interview-qa:
+    environment:
+      MYSQL_HOST: ${MYSQL_HOST:-mysql}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set the interview_qa MySQL password}
+      REQUIRE_MYSQL_V2: "true"
+    volumes:
+      - documents:/app/data
+    networks:
+      - default
+      - shared-services
+
+networks:
+  shared-services:
+    external: true
+
+volumes:
+  documents:

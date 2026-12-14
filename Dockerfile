@@ -14,6 +14,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/app/ ./app/
 COPY backend/interview_preview/ ./interview_preview/
 COPY --from=frontend /build/dist/ ./static/
+RUN mkdir -p /app/data/documents && chown -R 10001:10001 /app/data
+ENV DOCUMENT_STORAGE_DIR=/app/data/documents
 
 USER 10001:10001
 EXPOSE 8000

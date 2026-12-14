@@ -1,0 +1,9 @@
+services:
+  interview-qa:
+    environment:
+      MYSQL_DATABASE: website-dev
+      DOCUMENT_STORAGE_BACKEND: mysql
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-website_dev_qwen_vl}
+    cpus: 1.0
+    mem_limit: 768m

@@ -8,6 +8,11 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 
+DEEPSEEK_FLASH_MODELS = ("deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp")
+DEEPSEEK_CONTEXT_WINDOW = 1_048_576
+DEFAULT_CONTEXT_WINDOW = 32_768
+
+
 def first_env(*names: str, default: str = "") -> str:
     return next((value.strip() for name in names if (value := os.getenv(name, "")).strip()), default)
 
@@ -20,6 +25,7 @@ class Settings:
     timeout_seconds: float = 90
     max_tokens: int = 4096
     agent_engine: str = "langgraph"
+    context_window: int | None = None
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.base_url)
@@ -29,10 +35,25 @@ class Settings:
             raise ValueError("请检查 AGENT_MODEL、AGENT_TIMEOUT_SECONDS（1–600）和 AGENT_MAX_TOKENS（1–32768）。")
         if self.agent_engine not in {"langgraph", "manual"}:
             raise ValueError("AGENT_ENGINE 必须是 langgraph 或 manual。")
+        if self.context_window is not None and self.context_window <= self.max_tokens:
+            raise ValueError("AGENT_CONTEXT_WINDOW 必须大于 AGENT_MAX_TOKENS。")
+
+    @property
+    def uses_deepseek_flash(self) -> bool:
+        return urlsplit(self.base_url).hostname == "api.deepseek.com" and self.model in DEEPSEEK_FLASH_MODELS
+
+    @property
+    def context_input_budget(self) -> int:
+        window = self.context_window
+        if window is None:
+            official_pro = urlsplit(self.base_url).hostname == "api.deepseek.com" and self.model == "deepseek-v4-pro"
+            window = DEEPSEEK_CONTEXT_WINDOW if self.uses_deepseek_flash or official_pro else DEFAULT_CONTEXT_WINDOW
+        return min(window * 3 // 5, window - self.max_tokens)
 
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+        context_window = first_env("AGENT_CONTEXT_WINDOW")
         return cls(
             api_key=first_env("AGENT_API_KEY", "SPRING_AI_OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
             base_url=first_env("AGENT_BASE_URL", "SPRING_AI_OPENAI_BASE_URL", default="https://api.deepseek.com").rstrip("/"),
@@ -40,4 +61,5 @@ class Settings:
             timeout_seconds=float(first_env("AGENT_TIMEOUT_SECONDS", default="90")),
             max_tokens=int(first_env("AGENT_MAX_TOKENS", default="4096")),
             agent_engine=first_env("AGENT_ENGINE", default="langgraph"),
+            context_window=int(context_window) if context_window else None,
         )

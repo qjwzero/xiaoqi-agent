@@ -14,6 +14,7 @@ from tokenizers import Tokenizer
 
 from app.llm import ModelClient
 from .hybrid import VectorSearch, recall
+from .progress import ProgressReporter, report_progress
 from .react import InterviewReAct, ReActFields
 from .retrieval import Evidence, EvidenceSelection, LibraryIndex, assess_evidence, compose_answer
 from .resume import compose_resume
@@ -85,6 +86,7 @@ class Intent(BaseModel):
 class TurnState(ReActFields, total=False):
     question: str
     history: list[dict]
+    progress: ProgressReporter | None
     intent: Intent
     query: str
     alternative: str
@@ -145,6 +147,7 @@ class ConversationAgent:
         return count + REQUEST_TOKEN_RESERVE
 
     async def identify_intent(self, state: TurnState):
+        report_progress(state, "正在识别问题意图…")
         question = state["question"]
         if is_resume_question(question):
             return {"intent": Intent(intent="resume_overview", query=question)}
@@ -161,10 +164,12 @@ class ConversationAgent:
         return None
 
     async def compose_resume(self, state: TurnState):
+        report_progress(state, "正在读取简历并整理回答…")
         return {"result": await compose_resume(self.model, self.library, state["intent"].query, self.input_tokens)}
 
     @staticmethod
     def expand_keywords(state: TurnState):
+        report_progress(state, "正在整理检索关键词…")
         intent = state["intent"]
         query = " ".join(dict.fromkeys((state["question"], intent.query)))
         source = query.casefold()
@@ -180,12 +185,14 @@ class ConversationAgent:
         }
 
     async def recall(self, state: TurnState):
+        report_progress(state, "正在检索知识库…")
         intent = state["intent"]
         result = await recall(self.library, state["query"], intent.intent, intent.project_name,
                               vector=self.vector, semantic_query=intent.query)
         return {"candidates": result.merged()}
 
     async def evaluate(self, state: TurnState):
+        report_progress(state, "正在筛选资料并核对证据…")
         intent = state["intent"]
         selection, selected = await assess_evidence(
             self.model, self.library, intent.query, state["candidates"],
@@ -195,6 +202,8 @@ class ConversationAgent:
         return {"selection": selection, "selected": selected}
 
     async def compose(self, state: TurnState):
+        if state["selected"]:
+            report_progress(state, "正在整理并生成回答…")
         result = await compose_answer(
             self.model, self.library, state["question"], state["selection"], state["selected"],
             resolved_question=state["intent"].query,
@@ -206,10 +215,10 @@ class ConversationAgent:
         return {"result": {"status": "clarify", "answer": "你指的是哪个项目、技术点或上一轮的哪部分？请补充一下。",
                            "sources": []}}
 
-    async def run(self, question: str, history: list[dict]) -> dict:
+    async def run(self, question: str, history: list[dict], *, progress: ProgressReporter | None = None) -> dict:
         with tracing_context(enabled=False):
             state = await self.graph.ainvoke(
-                {"question": question, "history": history},
+                {"question": question, "history": history, "progress": progress},
                 config={"recursion_limit": 20 if self.use_react else 10},
             )
         return state["result"]

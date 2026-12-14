@@ -3,11 +3,16 @@
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
 from typing import Annotated
 from uuid import UUID, uuid4
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from pymysql import MySQLError
 
@@ -15,6 +20,7 @@ from app.llm import ModelError
 from .agent import ConversationAgent
 from .auth import Principal, database, require
 from .database import Database
+from .progress import ProgressReporter
 from .retrieval import answer
 from .visibility import visible_evidence_ids
 
@@ -213,6 +219,42 @@ def finish_turn(store: Database, session_id: str, claim: dict, result: dict | No
         return public_message(cur.fetchone())
 
 
+async def stream_turn(complete: Callable[[ProgressReporter], Awaitable[dict]]) -> AsyncIterator[str]:
+    events: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def emit(event: str, payload: dict):
+        loop.call_soon_threadsafe(events.put_nowait, (event, payload))
+
+    async def produce():
+        try:
+            result = await complete(lambda message: emit("progress", {"message": message}))
+        except HTTPException as exc:
+            emit("error", {"status": exc.status_code, "detail": exc.detail})
+        except Exception:
+            logger.exception("Conversation stream failed")
+            emit("error", {"status": 502, "detail": "本轮处理失败，可以重试。"})
+        else:
+            emit("result", result)
+
+    worker = asyncio.create_task(produce())
+    try:
+        while True:
+            try:
+                event, payload = await asyncio.wait_for(events.get(), 12)
+            except TimeoutError:
+                yield ": keep-alive\n\n"
+                continue
+            yield f"event: {event}\ndata: {json.dumps(jsonable_encoder(payload), ensure_ascii=False)}\n\n"
+            if event in {"result", "error"}:
+                return
+    finally:
+        if not worker.done():
+            worker.cancel()
+            with CancelScope(shield=True), suppress(asyncio.CancelledError):
+                await worker
+
+
 @router.post("/sessions/{session_id}/messages")
 async def post_message(
     session_id: UUID, payload: TurnRequest, request: Request,
@@ -222,22 +264,39 @@ async def post_message(
     timeout = request.app.state.turn_timeout
     claim = await run_in_threadpool(begin_turn, store, principal, session, str(payload.turn_id),
                                     payload.question, int(timeout) + 15)
-    if "message" in claim:
-        return claim["message"]
 
-    async def run_turn():
-        agent = request.app.state.agent
-        history = await run_in_threadpool(recent_context, store, session, claim["sequence"], payload.question, agent)
-        return await agent.run(payload.question, history)
+    async def complete(progress: ProgressReporter | None = None):
+        if "message" in claim:
+            return claim["message"]
 
-    try:
-        result = await asyncio.wait_for(run_turn(), timeout)
-    except asyncio.TimeoutError:
-        await run_in_threadpool(finish_turn, store, session, claim, None, "model_timeout")
-        raise HTTPException(504, "本轮处理超时，可以重试。") from None
-    except (ModelError, MySQLError) as exc:
-        if isinstance(exc, MySQLError):
-            logger.warning("Conversation retrieval database error %s", exc.args[0])
-        await run_in_threadpool(finish_turn, store, session, claim, None, "processing_failed")
-        raise HTTPException(502, "本轮处理失败，可以重试。") from None
-    return await run_in_threadpool(finish_turn, store, session, claim, result)
+        async def run_turn():
+            if progress:
+                progress("正在读取会话上下文…")
+            agent = request.app.state.agent
+            history = await run_in_threadpool(recent_context, store, session, claim["sequence"], payload.question, agent)
+            return await agent.run(payload.question, history, progress=progress)
+
+        try:
+            result = await asyncio.wait_for(run_turn(), timeout)
+            return await run_in_threadpool(finish_turn, store, session, claim, result)
+        except asyncio.CancelledError:
+            with CancelScope(shield=True):
+                try:
+                    await run_in_threadpool(finish_turn, store, session, claim, None, "processing_interrupted")
+                except (HTTPException, MySQLError):
+                    logger.warning("Interrupted conversation could not release its lease")
+            raise
+        except asyncio.TimeoutError:
+            await run_in_threadpool(finish_turn, store, session, claim, None, "model_timeout")
+            raise HTTPException(504, "本轮处理超时，可以重试。") from None
+        except (ModelError, MySQLError) as exc:
+            if isinstance(exc, MySQLError):
+                logger.warning("Conversation retrieval database error %s", exc.args[0])
+            await run_in_threadpool(finish_turn, store, session, claim, None, "processing_failed")
+            raise HTTPException(502, "本轮处理失败，可以重试。") from None
+
+    accept = request.headers.get("accept", "")
+    if any(item.split(";", 1)[0].strip().lower() == "text/event-stream" for item in accept.split(",")):
+        return StreamingResponse(stream_turn(complete), media_type="text/event-stream",
+                                 headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
+    return await complete()

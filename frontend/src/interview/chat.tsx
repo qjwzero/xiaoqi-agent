@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { api, errorText, json, type Answer, type AnswerStatus, type Source } from './api'
+import { api, errorText, json, streamTurn, type Answer, type AnswerStatus, type Source } from './api'
 import './chat.css'
 
 const labels: Record<AnswerStatus, string> = {
@@ -84,9 +84,10 @@ export function AnswerBlock({ response }: { response: Answer }) {
   </>
 }
 
-function Reply({ message, draft, retry }: {
+function Reply({ message, draft, steps, retry }: {
   message: Message
   draft: Draft | null
+  steps?: string[]
   retry?: () => void
 }) {
   if (message.role === 'user') {
@@ -96,9 +97,17 @@ function Reply({ message, draft, retry }: {
     </article>
   }
 
+  const progress = steps?.length ? <ol className="chat-progress-steps" aria-label="执行步骤">
+    {steps.map((step, index) => <li key={index}>{step}</li>)}
+  </ol> : null
+
   return <article className="chat-message chat-message-assistant" aria-label="助手回答">
     <span className="chat-avatar chat-avatar-assistant" aria-hidden="true">答</span>
     <div className="chat-reply">
+      {progress && (message.status === 'processing' ? progress : <details className="chat-progress">
+        <summary>执行过程</summary>
+        {progress}
+      </details>)}
       {message.status === 'complete' && message.result_status ? <AnswerBlock response={{
         status: message.result_status, answer: message.content, sources: message.sources,
       }}/> : message.status === 'failed' ? (
@@ -106,10 +115,10 @@ function Reply({ message, draft, retry }: {
           <span role="alert">{draft?.error || '本轮处理失败。'}</span>
           {retry && <button className="chat-text-button" onClick={retry}>重试</button>}
         </div>
-      ) : (
+      ) : !progress && (
         <div className="chat-processing" role="status">
           <span className="chat-processing-dots" aria-hidden="true"><i/><i/><i/></span>
-          正在查找和核对资料…
+          正在处理本轮问题…
         </div>
       )}
     </div>
@@ -160,6 +169,7 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [draft, setDraft] = useState<Draft | null>(null)
+  const [progressByTurn, setProgressByTurn] = useState<Record<string, string[]>>({})
   const [filter, setFilter] = useState('')
   const [showSidebar, setShowSidebar] = useState(false)
   const timeline = useMemo(() => addDraft(messages, draft), [messages, draft])
@@ -233,7 +243,7 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
     } else if (stickToEnd.current) {
       viewport.scrollTop = viewport.scrollHeight
     }
-  }, [timeline])
+  }, [timeline, progressByTurn])
 
   function selectSession(id: string | null) {
     selected.current = id
@@ -281,6 +291,7 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
     setError('')
     setQuestion('')
     setDraft({ id: turnId, question: text })
+    setProgressByTurn(previous => ({ ...previous, [turnId]: [] }))
     let active = selected.current
     try {
       if (!active) {
@@ -289,7 +300,9 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
         setSessionId(active)
         history.replaceState(null, '', `/?session=${encodeURIComponent(active)}`)
       }
-      const message = await api<Message>(`/sessions/${active}/messages`, json('POST', { question: text, turn_id: turnId }))
+      const message = await streamTurn<Message>(`/sessions/${active}/messages`, { question: text, turn_id: turnId }, step => {
+        setProgressByTurn(previous => ({ ...previous, [turnId]: [...(previous[turnId] ?? []), step] }))
+      })
       if (message.result_status) {
         const reply = { status: message.result_status, answer: message.content, sources: message.sources }
         setDraft({ id: turnId, question: text, reply })
@@ -362,6 +375,7 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
           </div>}
           {timeline.map(message => <Reply key={`${message.turn_id}:${message.role}`} message={message}
             draft={draft?.id === message.turn_id ? draft : null}
+            steps={progressByTurn[message.turn_id]}
             retry={retryQuestion && !pending && !busy && message === lastReply
               ? () => void send(retryQuestion, message.turn_id) : undefined}/>)}
         </section>

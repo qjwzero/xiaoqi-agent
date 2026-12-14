@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from app.llm import ModelClient, ToolCall
 from .hybrid import VectorSearch, recall
+from .progress import report_progress
 from .resume import compose_resume
 from .retrieval import Evidence, LibraryIndex, MAX_CANDIDATES, compose_answer, select_evidence
 
@@ -108,6 +109,7 @@ class InterviewReAct:
             }, ensure_ascii=False)},
             *state.get("tool_messages", []),
         ]
+        report_progress(state, "正在判断下一步操作…")
         call = await self.model.choose_tool(messages, tools)
         if call is not None and call.name in names:
             try:
@@ -129,6 +131,7 @@ class InterviewReAct:
         if call.name == "search_knowledge":
             observation, update = await self.search_knowledge(state, SearchArguments.model_validate_json(call.arguments))
         elif call.name == "read_resume":
+            report_progress(state, "正在读取公开简历资料…")
             observation, update = await self.read_resume()
         else:
             observation, update = await self.finalize_answer(state, FinalizeArguments.model_validate_json(call.arguments))
@@ -147,6 +150,7 @@ class InterviewReAct:
         if key in keys:
             return {"status": "duplicate_query"}, {"stop_searching": True}
 
+        report_progress(state, f"正在进行第 {len(keys) + 1} 次知识库检索…")
         intent = state["intent"]
         recall_result = await recall(self.library, query, intent.intent, intent.project_name, vector=self.vector)
         found = await run_in_threadpool(self.library.visible, recall_result.merged())
@@ -173,10 +177,13 @@ class InterviewReAct:
     async def finalize_answer(self, state, arguments: FinalizeArguments) -> tuple[dict, dict]:
         intent = state["intent"]
         if intent.intent == "resume_overview":
+            if state["resume_fragments"]:
+                report_progress(state, "正在整理简历资料并生成回答…")
             result = await compose_resume(self.model, self.library, intent.query, self.input_tokens,
                                           evidence=state["resume_fragments"])
             return {}, {"result": result}
 
+        report_progress(state, "正在核对片段和引用…")
         ranked = ranked_evidence(state.get("search_groups", []))
         ordered_ids = dict.fromkeys([*(key for key in arguments.evidence_ids if key in ranked), *ranked])
         visible = await run_in_threadpool(self.library.visible, [ranked[key] for key in ordered_ids])
@@ -185,9 +192,12 @@ class InterviewReAct:
         search_count = len(state.get("search_keys", []))
         if (selection.status != "answered" and can_search(state)
                 and search_count > state.get("verified_search_count", -1)):
+            report_progress(state, "发现证据缺口，正在准备补查…")
             return {"status": selection.status, "missing_aspects": selection.missing}, {
                 "verified_search_count": search_count,
             }
+        if selected:
+            report_progress(state, "正在整理并生成回答…")
         result = await compose_answer(self.model, self.library, state["question"], selection, selected,
                                       resolved_question=intent.query)
         return {}, {"result": result}

@@ -47,16 +47,19 @@ def completion(*, data=None, name=None, arguments=None, call_id=None):
     })
 
 
-async def ask(question, respond):
+async def ask(question, respond, progress=None):
     settings = Settings(api_key="test-key", base_url="https://provider.example", model="test-model", agent_engine="react")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         model = ModelClient(settings, AsyncOpenAI(api_key=settings.api_key, base_url=settings.base_url, http_client=http))
-        return await ConversationAgent(model, Library()).run(question, [{"role": "user", "content": "聊聊 Alpha。"}])
+        return await ConversationAgent(model, Library()).run(
+            question, [{"role": "user", "content": "聊聊 Alpha。"}], progress=progress,
+        )
 
 
 async def check_evidence_gap():
     actions = []
     verified = []
+    steps = []
     script = [
         ("search_knowledge", {"query": "first_signal"}),
         ("finalize_answer", {"evidence_ids": ["implementation"]}),
@@ -91,10 +94,14 @@ async def check_evidence_gap():
         assert {item["id"] for item in data["evidence"]} == {"implementation", "result"}
         return completion(data={"markdown": "**实现**使用幂等记录，回归验证通过。", "evidence_ids": ["implementation", "result"]})
 
-    result = await ask("那实现和结果如何？", respond)
+    result = await ask("那实现和结果如何？", respond, progress=steps.append)
     assert actions == [name for name, _ in script]
     assert verified == [{"implementation"}, {"implementation", "result"}]
     assert result["status"] == "answered" and {row["id"] for row in result["sources"]} == verified[-1]
+    assert steps[0] == "正在识别问题意图…"
+    assert steps.index("正在进行第 1 次知识库检索…") < steps.index("发现证据缺口，正在准备补查…")
+    assert steps.index("发现证据缺口，正在准备补查…") < steps.index("正在进行第 2 次知识库检索…")
+    assert steps[-1] == "正在整理并生成回答…"
 
 
 async def check_duplicate_query():

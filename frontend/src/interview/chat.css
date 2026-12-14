@@ -240,6 +240,12 @@
 .chat-processing-dots i:nth-child(3) { animation-delay: 0.3s; }
 @keyframes chat-pulse { 0%, 65%, 100% { opacity: 0.4; } 30% { opacity: 1; } }
 .chat-processing-failed { color: #853931; background: #fcf3f1; }
+.chat-progress, .chat-progress-steps { color: var(--chat-muted); font-size: 0.82rem; line-height: 1.55; }
+.chat-progress { justify-self: start; max-width: 100%; }
+.chat-progress > summary { cursor: pointer; }
+.chat-progress-steps { list-style: none; margin: 0; padding: 0 0 0 0.7rem; border-left: 2px solid var(--chat-line); }
+.chat-progress > .chat-progress-steps { margin-top: 0.4rem; }
+.chat-progress-steps li + li { margin-top: 0.2rem; }
 .chat-answer-status {
   justify-self: start;
   padding: 0.16rem 0.55rem;

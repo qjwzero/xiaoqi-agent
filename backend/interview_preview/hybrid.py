@@ -1,4 +1,4 @@
-"""Semantic recall over a Qdrant replica of indexed public evidence."""
+"""Semantic recall over a Qdrant replica of committed document evidence."""
 
 import asyncio
 import logging
@@ -115,12 +115,21 @@ class VectorSearch:
         return response.json()["result"]
 
     async def search(self, index: SearchIndex, question: str, intent: str, project: str | None) -> list[Evidence]:
-        if not any(item.kind != "resume" and matches_scope(item, intent, project) for item in index.by_id.values()):
+        eligible = [item for item in index.by_id.values() if item.kind != "resume" and matches_scope(item, intent, project)]
+        if not eligible:
             return []
-        where: dict = {}
+        document_ids = sorted({item.document_id for item in eligible if item.document_id})
+        where = {"must": [{"should": [
+            {"key": "document_id", "match": {"any": document_ids}},
+            # Legacy points are allowed only if their IDs match currently searchable fragments.
+            {"must": [
+                {"is_empty": {"key": "document_id"}},
+                {"has_id": [self.point_id(item) for item in eligible]},
+            ]},
+        ]}]}
         project_filter = {"key": "kind", "match": {"value": "project"}}
         if intent == "project":
-            where["must"] = [project_filter]
+            where["must"].append(project_filter)
             if project:
                 where["must"].append({"key": "project", "match": {"value": project.casefold()}})
         elif project:
@@ -156,57 +165,74 @@ class VectorSearch:
         points = [{
             "id": self.point_id(item), "vector": vector,
             "payload": {
-                "chunk_id": item.id, "kind": item.kind, "project": (item.project_name or "").casefold(),
+                "document_id": item.document_id, "chunk_id": item.id, "kind": item.kind, "project": (item.project_name or "").casefold(),
                 **({"lease": lease} if lease else {}),
             },
         } for item, vector in zip(items, vectors, strict=True)]
-        await self.qdrant("PUT", "/points?wait=true", {"points": points})
+        result = await self.qdrant("PUT", "/points?wait=true", {"points": points})
+        if result.get("status") != "completed":
+            raise VectorError("Qdrant did not confirm the point update")
 
     async def prepare_document(
-        self, items: list[Evidence], lease: str, *, public: bool,
+        self, items: list[Evidence], lease: str,
     ) -> list[tuple[str, str, bytes]]:
-        create = public and await self.qdrant("GET", missing_ok=True) is None
+        create = await self.qdrant("GET", missing_ok=True) is None
         cache = []
         for start in range(0, len(items), SYNC_BATCH):
             batch = items[start:start + SYNC_BATCH]
             vectors = await asyncio.gather(*(self.embed(self.text(item)) for item in batch))
-            if public:
-                await self.upsert(batch, vectors, lease=lease, create=create)
-                create = False
+            await self.upsert(batch, vectors, lease=lease, create=create)
+            create = False
             cache.extend(
                 (item.id, self.point_id(item), pack(f"<{len(vector)}f", *vector))
                 for item, vector in zip(batch, vectors, strict=True)
             )
         return cache
 
-    async def sync(self, library: LibraryIndex, snapshot: SearchIndex) -> bool:
-        current = {self.point_id(item): item for item in snapshot.by_id.values() if item.kind != "resume"}
+    async def sync(self, library: LibraryIndex) -> tuple[int, bool]:
         collection = await self.qdrant("GET", missing_ok=True)
-        existing: dict[str, str | None] = {}
+        existing = {}
         if collection is not None:
+            if "document_id" not in collection.get("payload_schema", {}):
+                await self.qdrant("PUT", "/index?wait=true", {
+                    "field_name": "document_id", "field_schema": "keyword",
+                })
             offset = None
             while True:
                 page = await self.qdrant("POST", "/points/scroll", {
-                    "limit": 256, "with_payload": ["lease"], "with_vector": False,
+                    "limit": 256, "with_payload": ["lease", "document_id"], "with_vector": False,
                     **({"offset": offset} if offset is not None else {}),
                 })
-                existing.update((point["id"], (point.get("payload") or {}).get("lease")) for point in page["points"])
+                existing.update((point["id"], point.get("payload") or {}) for point in page["points"])
                 offset = page.get("next_page_offset")
                 if offset is None:
                     break
 
-        active_leases = await run_in_threadpool(library.active_document_leases)
-        if await run_in_threadpool(library.current) is not snapshot:
-            return False
-        # Keep valid points created before the manual vectorization workflow.
-        stale = sorted(point for point, lease in existing.items() if point not in current and lease not in active_leases)
+        version, evidence, active_leases = await run_in_threadpool(library.vector_inventory)
+        current = {self.point_id(item): item for item in evidence}
+        if await run_in_threadpool(library.index_version) != version:
+            return version, False
+        stale = [point for point, payload in existing.items()
+                 if point not in current and payload.get("lease") not in active_leases]
         for start in range(0, len(stale), 256):
             await self.qdrant("POST", "/points/delete?wait=true", {"points": stale[start:start + 256]})
-        missing = [item for key, item in current.items() if item.vector_requested and key not in existing]
-        batch = await run_in_threadpool(library.visible, missing[:SYNC_BATCH])
-        if not batch:
-            return not missing
 
+        # Patch legacy payloads in place. Existing embeddings and point IDs stay intact.
+        legacy = {}
+        for point, payload in existing.items():
+            item = current.get(point)
+            if item and item.document_id != payload.get("document_id"):
+                legacy.setdefault(item.document_id, []).append(point)
+        for document_id, points in legacy.items():
+            for start in range(0, len(points), 256):
+                await self.qdrant("POST", "/points/payload?wait=true", {
+                    "points": points[start:start + 256], "payload": {"document_id": document_id},
+                })
+
+        missing = [item for key, item in current.items() if item.vector_requested and key not in existing]
+        batch = missing[:SYNC_BATCH]
+        if not batch:
+            return version, True
         cache = await run_in_threadpool(library.cached_vectors, tuple(item.id for item in batch))
 
         async def vector_for(item: Evidence) -> list[float]:
@@ -216,10 +242,10 @@ class VectorSearch:
             return await self.embed(self.text(item))
 
         vectors = await asyncio.gather(*(vector_for(item) for item in batch))
-        if await run_in_threadpool(library.current) is not snapshot:
-            return False
+        if await run_in_threadpool(library.index_version) != version:
+            return version, False
         await self.upsert(batch, vectors, create=collection is None)
-        return len(batch) == len(missing)
+        return version, len(batch) == len(missing)
 
 
 VECTOR_FAILURES = (httpx.HTTPError, VectorError, ValueError, KeyError, TypeError, IndexError, AttributeError)
@@ -237,16 +263,22 @@ async def recall(
             semantic = await asyncio.wait_for(vector.search(index, semantic_query or question, intent, project), 6)
         except (*VECTOR_FAILURES, TimeoutError) as exc:
             logger.warning("Vector recall deferred (%s).", type(exc).__name__)
-    return Recall(keyword, semantic)
+    visible = {item.id for item in await run_in_threadpool(library.visible, [*keyword, *semantic])}
+    return Recall([item for item in keyword if item.id in visible], [item for item in semantic if item.id in visible])
 
 
 async def vector_worker(vector: VectorSearch, library: LibraryIndex, stop: asyncio.Event):
-    synced = None
+    last_version = None
+    next_check = 0.0
+    loop = asyncio.get_running_loop()
     while not stop.is_set():
         try:
-            snapshot = await run_in_threadpool(library.current)
-            if snapshot is not synced and await vector.sync(library, snapshot):
-                synced = snapshot
+            version = await run_in_threadpool(library.index_version)
+            if version != last_version or loop.time() >= next_check:
+                synced_version, complete = await vector.sync(library)
+                if complete:
+                    last_version = synced_version
+                    next_check = loop.time() + 60
         except (*VECTOR_FAILURES, MySQLError) as exc:
             logger.warning("Vector indexing deferred (%s).", type(exc).__name__)
         try:

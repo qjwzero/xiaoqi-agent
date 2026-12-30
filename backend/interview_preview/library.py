@@ -351,7 +351,7 @@ async def upload(request: Request, principal: Principal = Depends(require("docum
     visibility = "inherit" if "document:publish" in principal.resources else "private"
     return await run_in_threadpool(save_upload, store, request.app.state.document_dir,
                                    filename, extension[1:], data, metadata, visibility,
-                                   metadata.kind != "resume" and request.app.state.vector_search is not None)
+                                   metadata.kind != "resume")
 
 
 @router.patch("/documents/{document_id}", dependencies=[Depends(require("document:publish"))])
@@ -553,13 +553,10 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate, request: Request,
         """, (payload.body, revision, len(data), hashlib.sha256(data).hexdigest(), identifier))
         queued = False
         if payload.publish:
-            vector_requested = request.app.state.vector_search is not None and doc["kind"] != "resume" and (
-                doc["vector_requested"] or doc["vector_status"] in ("pending", "processing")
-                or (not uploaded and not doc["published"])
-            )
+            vector_requested = doc["kind"] != "resume"
             try:
                 chunks, refs = parse_markdown(payload.body, doc["filename"])
-                analyze_images = uploaded and bool(refs)
+                analyze_images = bool(refs)
                 queued = analyze_images or vector_requested
                 if not chunks and not analyze_images:
                     raise ParseError("文档中没有可检索的正文。")
@@ -805,18 +802,14 @@ def parse_document_version(store: Database, directory: Path | None, doc: dict):
     return parse_document(original_source(store, directory, doc), doc)
 
 
-def current_parse_visibility(store: Database, doc: dict) -> bool:
+def check_parse_lease(store: Database, doc: dict):
     with store.transaction() as cur:
-        cur.execute(f"""
-            {FOLDER_VISIBILITY}
-            SELECT {DOCUMENT_VISIBILITY} AS is_public FROM document d
-            LEFT JOIN folder_visibility f ON f.id = d.folder_id
-            WHERE d.id = %s AND d.lease_token = %s AND d.lease_until > UTC_TIMESTAMP(6)
+        cur.execute("""
+            SELECT 1 FROM document
+            WHERE id = %s AND lease_token = %s AND lease_until > UTC_TIMESTAMP(6)
         """, (doc["id"], doc["lease"]))
-        row = cur.fetchone()
-        if row is None:
+        if not cur.fetchone():
             raise DocumentDeadlineExceeded
-        return bool(row["is_public"])
 
 
 def image_chunks(images: list[tuple[ImageReference, ImageEvidence]]) -> list[tuple[str, str, str]]:
@@ -852,9 +845,10 @@ def finish_document(
                 cur.executemany("INSERT INTO evidence_vector (evidence_id, point_id, content) VALUES (%s, %s, %s)", cache)
         invalidate_index(cur)
         cur.execute("""
-            UPDATE document SET status = %s, error = %s, lease_token = NULL, lease_until = NULL WHERE id = %s
+            UPDATE document SET status = %s, error = %s, vector_requested = vector_requested OR %s,
+              lease_token = NULL, lease_until = NULL WHERE id = %s
             AND (%s <> 'ready' OR lease_until > UTC_TIMESTAMP(6))
-        """, (status, message, doc["id"], status))
+        """, (status, message, bool(cache), doc["id"], status))
         if not cur.rowcount:
             raise DocumentDeadlineExceeded
 
@@ -885,17 +879,17 @@ async def process_one(
                 raise ParseError(warning or "文档中没有可检索的正文或图片说明。")
 
             cache = None
-            if doc["kind"] != "resume" and doc["vector_requested"]:
+            if doc["kind"] != "resume":
                 stage = "向量解析和入库"
                 if vector is None:
                     raise ParseError("当前后端的向量服务未配置，请配置后重试。")
-                public = await run_in_threadpool(current_parse_visibility, store, doc)
+                await run_in_threadpool(check_parse_lease, store, doc)
                 evidence = [
                     Evidence(f"{doc['id']}:{doc['lease']}:{ordinal}", title, section, excerpt, doc["id"],
                              doc["kind"], doc["project_name"], vector_requested=True)
                     for ordinal, (title, section, excerpt) in enumerate([*chunks, *image_chunks(images)], 1)
                 ]
-                cache = await vector.prepare_document(evidence, doc["lease"], public=public)
+                cache = await vector.prepare_document(evidence, doc["lease"])
         stage = "保存解析结果"
         await run_in_threadpool(finish_document, store, doc, chunks, images, "ready", warning, cache)
     except asyncio.CancelledError:
@@ -983,7 +977,7 @@ async def process_vectorization(store: Database, vector: VectorSearch) -> bool:
         async with asyncio.timeout(DOCUMENT_TIMEOUT_SECONDS):
             evidence = await run_in_threadpool(vectorization_evidence, store, doc)
             if evidence:
-                cache = await vector.prepare_document(evidence, doc["lease"], public=False)
+                cache = await vector.prepare_document(evidence, doc["lease"])
             else:
                 error = "文档中没有可向量化的片段。"
     except asyncio.CancelledError:

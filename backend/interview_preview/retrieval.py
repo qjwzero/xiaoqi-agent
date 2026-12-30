@@ -178,14 +178,32 @@ class LibraryIndex:
                 self.version = version
             return self.index
 
-    def active_document_leases(self) -> set[str]:
+    def vector_inventory(self) -> tuple[int, list[Evidence], set[str]]:
+        # Use one MySQL snapshot for committed fragments and the leases protecting in-flight points.
         with self.database.transaction() as cur:
+            cur.execute("SELECT index_version FROM app_state WHERE id = 1")
+            version = cur.fetchone()["index_version"]
+            cur.execute("""
+                SELECT e.id, e.title, e.section, e.excerpt, e.document_id, d.kind, d.project_name,
+                       (d.status = 'ready' AND d.vector_requested) AS vector_requested
+                FROM evidence_chunks e JOIN document d ON d.id = e.document_id
+                WHERE d.kind <> 'resume' AND d.status <> 'deleting'
+                  AND (d.markdown_draft IS NULL OR d.published = TRUE)
+                ORDER BY d.created_at, d.id, e.ordinal, e.id
+            """)
+            evidence = [Evidence(**row) for row in cur.fetchall()]
             cur.execute("""
                 SELECT lease_token FROM document
-                WHERE status IN ('processing', 'image_processing', 'edit_processing', 'parse_processing')
+                WHERE (status IN ('processing', 'image_processing', 'edit_processing', 'parse_processing')
+                       OR (status = 'ready' AND vector_status = 'processing'))
                 AND lease_until > UTC_TIMESTAMP(6) AND lease_token IS NOT NULL
             """)
-            return {row["lease_token"] for row in cur.fetchall()}
+            return version, evidence, {row["lease_token"] for row in cur.fetchall()}
+
+    def index_version(self) -> int:
+        with self.database.transaction() as cur:
+            cur.execute("SELECT index_version FROM app_state WHERE id = 1")
+            return cur.fetchone()["index_version"]
 
     def has_public_resume(self) -> bool:
         with self.database.transaction() as cur:

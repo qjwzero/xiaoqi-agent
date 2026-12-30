@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { api, documentKindLabels, errorText, json, type DocumentKind } from './api'
+import { AdminDialog } from './admin-controls'
+import { api, errorText, json, type DocumentKind } from './api'
 
 type EditableDocument = {
   id: string
@@ -14,36 +15,40 @@ type EditableDocument = {
   queued?: boolean
 }
 
-export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onClose }: {
-  documentId: string | null
-  folderId: string | null
+export function MarkdownEditor({ documentId, path, isPublic, canPublish, onChange, onClose }: {
+  documentId: string
+  path: string
+  isPublic: boolean
   canPublish: boolean
   onChange: () => void
   onClose: () => void
 }) {
-  const dialog = useRef<HTMLDialogElement>(null)
   const [doc, setDoc] = useState<EditableDocument | null>(null)
-  const [filename, setFilename] = useState('')
-  const [kind, setKind] = useState('general')
-  const [projectName, setProjectName] = useState('')
   const [body, setBody] = useState('')
-  const [pending, setPending] = useState(false)
-  const [loading, setLoading] = useState(!!documentId)
+  const [busy, setBusy] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [confirmation, setConfirmation] = useState<'publish' | 'discard' | null>(null)
+  const [pane, setPane] = useState<'body' | 'preview'>('body')
   const dirty = !!doc && body !== doc.body
-  const canSave = !!doc && new TextEncoder().encode(body).length <= doc.max_body_bytes
-
-  useEffect(() => { dialog.current?.showModal() }, [])
+  const size = new TextEncoder().encode(body).length
+  const canSave = !!doc && size <= doc.max_body_bytes
+  const canSubmit = canPublish && canSave && !!body.trim()
+  const forcesPublic = !!doc && !doc.uploaded && doc.kind !== 'resume'
+  const widensScope = forcesPublic && !isPublic
 
   useEffect(() => {
-    if (!documentId) return
-    let active = true
-    api<EditableDocument>(`/documents/${documentId}/markdown`).then(item => {
-      if (active) { setDoc(item); setBody(item.body) }
-    }).catch(error => { if (active) setError(errorText(error)) })
-      .finally(() => { if (active) setLoading(false) })
-    return () => { active = false }
+    const controller = new AbortController()
+    api<EditableDocument>(`/documents/${documentId}/markdown`, { signal: controller.signal })
+      .then(item => {
+        if (!controller.signal.aborted) { setDoc(item); setBody(item.body) }
+      }).catch(exception => {
+        if (!controller.signal.aborted) setError(errorText(exception))
+      }).finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
   }, [documentId])
 
   useEffect(() => {
@@ -54,26 +59,15 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
   }, [dirty])
 
   function dismiss() {
-    if (!pending && (!dirty || window.confirm('放弃本次尚未保存的修改？'))) onClose()
-  }
-
-  async function create(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (pending || !filename.trim()) return
-    setPending(true)
-    setError('')
-    try {
-      const item = await api<EditableDocument>('/documents/markdown', json('POST', {
-        filename, folder_id: folderId, kind, project_name: kind === 'project' ? projectName : null,
-      }))
-      setDoc(item)
-      onChange()
-    } catch (error) { setError(errorText(error)) } finally { setPending(false) }
+    if (busy) return
+    if (confirmation) setConfirmation(null)
+    else if (dirty) setConfirmation('discard')
+    else onClose()
   }
 
   async function save(publish: boolean) {
-    if (!doc || pending || !canSave) return
-    setPending(true)
+    if (!doc || busy || !canSave || (publish && !canSubmit)) return
+    setBusy(true)
     setError('')
     setNotice('')
     try {
@@ -82,55 +76,65 @@ export function MarkdownEditor({ documentId, folderId, canPublish, onChange, onC
       }))
       setDoc(item)
       setBody(item.body)
-      if (item.queued) setNotice('已提交发布，正在后台解析。')
-      else setNotice(publish ? '已发布。' : '草稿已保存。')
+      setConfirmation(null)
+      setNotice(item.queued ? '已提交发布，正在后台解析。' : publish ? '已发布。' : '草稿已保存。')
       onChange()
-    } catch (error) { setError(errorText(error)) } finally { setPending(false) }
+    } catch (exception) {
+      setError(errorText(exception))
+    } finally {
+      setBusy(false)
+    }
   }
 
-  return <dialog ref={dialog} className={`account-dialog markdown-editor${doc ? ' markdown-editor-wide' : ''}`}
-    aria-labelledby="markdown-editor-title" onCancel={event => { event.preventDefault(); dismiss() }}>
-    <div className="stack">
-      <div className="section-heading">
-        <h2 id="markdown-editor-title">{doc?.filename ?? (documentId ? '编辑 Markdown' : '新建 Markdown')}</h2>
-        <button type="button" className="quiet" disabled={pending} onClick={dismiss}>关闭</button>
+  const title = confirmation === 'publish' ? '确认发布' : confirmation === 'discard' ? '放弃修改' : 'Markdown 编辑器'
+  const submit = confirmation === 'discard' ? '放弃修改' : confirmation === 'publish' ?
+    (widensScope ? '确认公开并发布' : '确认发布') : canPublish && doc ? '保存并发布' : undefined
+  return <AdminDialog title={title} onClose={dismiss} error={error} busy={busy}
+    wide={!confirmation && !!doc} submit={submit} destructive={confirmation === 'discard'}
+    cancelLabel={confirmation ? '继续编辑' : '关闭'} disabled={confirmation !== 'discard' && !canSubmit}
+    onSubmit={() => {
+      if (confirmation === 'discard') onClose()
+      else if (confirmation === 'publish') void save(true)
+      else if (canSubmit) { setConfirmation('publish'); setError('') }
+    }}
+    extra={!confirmation && !!doc && <button type="button" className="secondary" disabled={busy || !canSave}
+      onClick={() => void save(false)}>保存草稿</button>}>
+    {loading && <p className="muted" role="status">正在读取文档…</p>}
+    {confirmation === 'publish' && <>
+      <p>{doc?.filename}</p>
+      <p className={widensScope ? 'admin-warning' : 'admin-info'}>{forcesPublic
+        ? widensScope ? '发布后范围由私有变为公开。就绪后可参与公开问答。'
+          : '发布后保持公开。如果文件范围刚被改为私有，发布会重新将其设为公开。'
+        : '发布会更新检索内容，沿用现有的公开范围。'}</p>
+    </>}
+    {confirmation === 'discard' && <p>放弃本次未保存的修改？已保存的草稿和发布版本会保留。</p>}
+    {!confirmation && doc && <>
+      <div className="admin-heading admin-editor-heading">
+        <strong>{doc.filename}</strong>
+        <small className="muted">{size.toLocaleString()} B / {doc.max_body_bytes / 1024 ** 2} MB</small>
       </div>
-      {loading && <p role="status" className="muted">正在读取文档…</p>}
-      {error && <p role="alert" className="error">{error}</p>}
-      {notice && <p role="status" className="notice">{notice}</p>}
-      {!documentId && !doc && <form className="stack" onSubmit={create}>
-        <label>文件名<input value={filename} onChange={event => setFilename(event.target.value)} maxLength={120} required/></label>
-        <label>资料分类<select value={kind} onChange={event => setKind(event.target.value)}>
-          {Object.entries(documentKindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select></label>
-        {kind === 'project' && <label>项目名称<input value={projectName} maxLength={120}
-          onChange={event => setProjectName(event.target.value)} required/></label>}
-        <button className="primary align-start" disabled={pending || !filename.trim()}>创建空文档</button>
-      </form>}
-      {doc && <>
-        <div className="markdown-editor-layout">
-          <label>Markdown 正文<textarea value={body} disabled={pending} spellCheck={false}
-            onChange={event => { setBody(event.target.value); setNotice('') }}/></label>
-          <section aria-label="预览">
-            <h3>预览</h3>
-            <div className="chat-markdown markdown-editor-preview">
-              {canSave ? <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={['img']}
-                components={{ a: props => <a href={props.href} target="_blank" rel="noopener noreferrer">{props.children}</a> }}>
-                {body}
-              </Markdown> : <p className="muted">缩短正文后可预览。</p>}
-            </div>
-          </section>
-        </div>
-        {!canSave && <p className="error" role="alert">Markdown 正文最多 {doc.max_body_bytes / 1024 ** 2} MB（UTF-8）。</p>}
-        {canPublish && <p className="muted">{doc.uploaded || doc.kind === 'resume'
-          ? '发布会更新检索片段，沿用文档现有的公开范围。'
-          : '发布后，已登录用户可在问答中检索此版本。'}</p>}
-        <div className="row">
-          <button type="button" className="secondary" disabled={pending || !canSave} onClick={() => void save(false)}>保存草稿</button>
-          {canPublish && <button type="button" className="primary" disabled={pending || !canSave || !body.trim()}
-            onClick={() => void save(true)}>保存并发布</button>}
-        </div>
-      </>}
-    </div>
-  </dialog>
+      <p className="muted admin-path">{path}</p>
+      <div className="admin-editor-tabs" aria-label="编辑器显示">
+        <button type="button" className="secondary" aria-pressed={pane === 'body'} onClick={() => setPane('body')}>编辑</button>
+        <button type="button" className="secondary" aria-pressed={pane === 'preview'} onClick={() => setPane('preview')}>预览</button>
+      </div>
+      <div className="admin-editor-layout" data-pane={pane}>
+        <label className="admin-editor-body">Markdown 正文<textarea value={body} disabled={busy} spellCheck={false}
+          onChange={event => { setBody(event.target.value); setNotice('') }}/></label>
+        <section className="admin-editor-preview" aria-label="预览">
+          <h3>效果预览</h3>
+          <div className="chat-markdown markdown-editor-preview">
+            {canSave ? <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={['img']}
+              components={{
+                a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer"/>,
+                table: ({ node: _node, ...props }) => <div className="chat-table-scroll"><table {...props}/></div>,
+              }}>{body}</Markdown> : <p className="muted">缩短正文后可预览。</p>}
+          </div>
+        </section>
+      </div>
+      {!canSave && <p className="error" role="alert">正文超出 {doc.max_body_bytes / 1024 ** 2} MB（UTF-8）。</p>}
+      {notice && <p className="notice" role="status">{notice}</p>}
+      {canPublish && <p className="muted">保存草稿会保留当前可检索的版本。{forcesPublic && '在线创建的非简历 Markdown 发布后为公开。'}</p>}
+    </>}
+  </AdminDialog>
 }

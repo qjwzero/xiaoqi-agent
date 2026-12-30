@@ -57,22 +57,17 @@ h1 { font-size: clamp(1.7rem, 4vw, 2.35rem); line-height: 1.2; margin-bottom: 1.
 h2 { font-size: 1.12rem; }
 h3 { font-size: 0.91rem; }
 
-.workspace { display: grid; gap: 1rem; align-items: start; grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr); }
 .stack { display: grid; gap: 0.8rem; align-content: start; }
 .panel { border: 1px solid var(--line); background: #fff; border-radius: 0.9rem; padding: 1.2rem; min-width: 0; }
 .section-heading, .row { display: flex; gap: 0.55rem; align-items: center; flex-wrap: wrap; }
 .section-heading { justify-content: space-between; }
-.primary, .secondary, .quiet, .nav-list button { padding: 0.48rem 0.75rem; border-radius: 0.5rem; border: 1px solid transparent; }
+.primary, .secondary, .quiet { padding: 0.48rem 0.75rem; border-radius: 0.5rem; border: 1px solid transparent; }
 .primary { background: var(--accent); color: white; font-weight: 650; }
 .primary:hover:enabled { background: #134a47; }
 .secondary { background: #f4f8f5; border-color: var(--line); color: #17443f; }
-.secondary:hover:enabled, .nav-list button:hover:enabled { background: #e8f1eb; }
+.secondary:hover:enabled { background: #e8f1eb; }
 .quiet { background: transparent; color: var(--accent); }
 .quiet:hover:enabled { text-decoration: underline; }
-.navigation { display: grid; gap: 0.8rem; }
-.nav-list { display: grid; gap: 0.25rem; max-height: 24rem; overflow: auto; }
-.nav-list button { display: block; width: 100%; text-align: left; background: transparent; color: #233f42; overflow-wrap: anywhere; }
-.nav-list button[aria-current] { background: #e2f1e9; color: #114b45; font-weight: 650; }
 .muted { color: var(--muted); }
 
 label { display: block; font-weight: 650; font-size: 0.94rem; }
@@ -116,12 +111,10 @@ textarea { resize: vertical; min-height: 5rem; }
   .account-background { grid-template-columns: 1fr; }
   .account-background aside { display: none; }
 }
-.mini-form { border-top: 1px solid var(--line); padding-top: 0.8rem; }
 .folder-tree ul { list-style: none; margin: 0 0 0 0.65rem; padding-left: 0.4rem; border-left: 1px solid var(--line); }
 .folder-tree li { margin: 0.12rem 0; }
 .folder-tree button { display: flex; align-items: center; gap: 0.45rem; }
 .folder-tree button[draggable="true"] { cursor: grab; }
-.folder-tree button.folder-drop-target { border-color: #377d74; background: #e2f1e9; }
 .folder-icon {
   position: relative;
   flex: 0 0 0.9rem;
@@ -140,51 +133,17 @@ textarea { resize: vertical; min-height: 5rem; }
   border-radius: 0.12rem 0.12rem 0 0;
   content: "";
 }
-.folder-hint { font-size: 0.82rem; }
-.folder-title { overflow-wrap: anywhere; }
-.folder-delete {
-  padding: 0.48rem 0.75rem;
-  border: 1px solid #e9bcbc;
-  border-radius: 0.5rem;
-  background: #fff5f3;
-  color: #852f2c;
-}
-.folder-delete:hover:enabled { background: #fce8e5; }
-.align-start { justify-self: start; }
-.document-row { display: flex; align-items: center; justify-content: space-between; gap: 0.65rem; border-top: 1px solid var(--line); padding-top: 0.6rem; overflow-wrap: anywhere; }
-.document-row button { flex-shrink: 0; }
-.document-error { color: #852f2c; }
-.library-options select { width: auto; }
-.markdown-editor-wide { width: min(64rem, calc(100% - 2rem)); }
-.markdown-editor h2 { overflow-wrap: anywhere; }
-.markdown-editor-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-.markdown-editor-layout textarea {
-  margin-top: 0.35rem;
-  min-height: 19rem;
-  height: min(48vh, 34rem);
-  font-family: Consolas, monospace;
-}
 .markdown-editor-preview {
   margin-top: 0.35rem;
   border: 1px solid var(--line);
   border-radius: 0.5rem;
-  min-height: 19rem;
-  height: min(48vh, 34rem);
   padding: 0.75rem;
   overflow: auto;
   overflow-wrap: anywhere;
 }
-.admin-tabs { justify-content: flex-start; }
-.admin-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 1rem; }
-.choices { display: grid; gap: 0.35rem; }
-.choices label { display: flex; align-items: center; gap: 0.45rem; }
 
 @media (max-width: 750px) {
   main { margin-block: 1.4rem; }
-  .workspace, .admin-columns { grid-template-columns: minmax(0, 1fr); }
-  .markdown-editor-layout { grid-template-columns: minmax(0, 1fr); }
-  .markdown-editor-layout textarea, .markdown-editor-preview { min-height: 12rem; height: 28vh; }
-  .nav-list { max-height: 12rem; }
   .header-inner { padding-block: 0.5rem; flex-wrap: wrap; }
   .panel { padding: 0.9rem; }
 }

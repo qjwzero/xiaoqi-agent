@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小七Agent · 资料管理交互说明</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fc;color:#202a43;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;--blue:#435bf6;--line:#e1e7f1;--muted:#606e87}
+button,input,select,textarea{font:inherit;color:inherit}button,select{cursor:pointer}button{border:0;background:none;padding:6px 10px;border-radius:8px;font-weight:500;white-space:nowrap}button:hover{color:var(--blue);background:#edf1ff}button:disabled{opacity:.42;cursor:not-allowed}button:focus-visible,input:focus,select:focus,textarea:focus{outline:2px solid #8295ff;outline-offset:1px}
+.row,header,.bar,.actions,.brand,footer,.buttons,.heading,.field,.file,.cols{display:flex;gap:10px;align-items:center}
+header,.bar,.heading,footer{justify-content:space-between}header{background:white;padding:0 3.2%;height:66px;border-bottom:1px solid var(--line)}.brand{font-size:18px;font-weight:700}.mark{display:grid;place-items:center;color:white;border-radius:13px 13px 13px 4px;background:var(--blue);width:33px;height:33px;font-weight:bold}.avatar{background:#e4eaff;color:#354ce7;border-radius:50%;width:34px}.muted,small,footer,p{color:var(--muted)}small{font-size:12px}p{margin:6px 0 12px}.btn,.primary,.danger{padding:8px 15px;border:1px solid var(--line);background:white;font-weight:600}.primary,.primary:hover{background:var(--blue);color:white;border-color:var(--blue)}.primary:hover{background:#354ad9}.danger,.danger:hover{background:#c02e3c;color:white;border-color:#c02e3c}.red{color:#bd3346}.link{color:#354edc}.bar{margin:28px 0 19px;flex-wrap:wrap}.tabs{display:flex;gap:20px}.tabs button{padding:9px 5px;font-size:15px;border-radius:0;color:var(--muted);border-bottom:2px solid transparent}.tabs .on{border-color:var(--blue);color:var(--blue);font-weight:650}
+main,footer{width:min(1280px,92%);margin:auto}.grid{display:grid;grid-template-columns:222px minmax(0,1fr);gap:20px}.card,.menu{border-radius:16px;background:white;border:1px solid var(--line);padding:21px;min-width:0}
+h1,h2,h3{font-weight:650;margin:0}h1{font-size:20px}h2{font-size:18px}h3{font-size:15px}.side{padding:15px 11px}.side .heading{padding:0 7px 10px}.folder{width:100%;display:flex;align-items:center;gap:9px;text-align:left;padding:11px;color:#3a4966}.folder svg{width:18px}.chosen{background:#edf1ff;color:#374fdf;font-weight:650}
+svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;vertical-align:-3px}
+.filters{margin:16px 0;display:flex;gap:10px;flex-wrap:wrap}input:not([type=checkbox]),select,textarea{border:1px solid #d6deeb;border-radius:8px;padding:9px 12px;min-width:0;background:white;width:100%}.filters select{width:auto}.filters input{max-width:260px}.filters .spacer{flex:1}
+.line{display:grid;grid-template-columns:minmax(0,1fr) 13% 17% 16% 18%;align-items:center;min-height:72px;border-bottom:1px solid var(--line);padding:8px 10px;gap:2px;font-size:13px}.line:last-child{border-bottom:0}.th{min-height:40px;color:var(--muted);background:#f5f7fc;border-radius:8px;border:0}.file{min-width:0;padding-right:10px}.file strong{overflow-wrap:anywhere}.file small,.file span{display:block}.type{display:grid;place-items:center;flex:none;width:29px;height:34px;background:#edf1ff;color:#3c56e7;font:700 12px/1 monospace;clip-path:polygon(0 0,72% 0,100% 24%,100% 100%,0 100%);border-radius:4px}.word{color:#1676b0;background:#e1f4ff}.status{font-size:13px;display:inline-flex;align-items:center;gap:6px}.status:before{content:"";background:currentColor;width:6px;height:6px;border-radius:50%}.ok{color:#00825c}.work{color:#4158dc}.warn{color:#ac5c08}.actions{justify-content:flex-end;gap:2px}.actions button,.scope{padding:6px}.scope{white-space:normal;text-align:left;padding-left:0}.scope small{display:block}.zero{text-align:center;padding:50px 0;color:var(--muted)}footer{padding:17px 0 26px;font-size:12px;flex-wrap:wrap}.menu{position:fixed;padding:6px;min-width:174px;box-shadow:0 9px 28px #1c31551f;border-radius:12px;z-index:3}.menu button{display:block;width:100%;text-align:left;padding:9px 12px}.menu .red{border-top:1px solid var(--line);margin-top:4px}
+dialog{border:0;border-radius:18px;padding:0;width:min(502px,94vw);max-width:96vw;color:inherit;box-shadow:0 25px 100px #17244936;max-height:92dvh}dialog::backdrop{background:#16274652;backdrop-filter:blur(3px)}
+dialog .heading{padding:18px 24px;border-bottom:1px solid var(--line)}.inside{padding:21px 25px 10px;overflow:auto;max-height:calc(92dvh - 148px)}.buttons{justify-content:flex-end;flex-wrap:wrap;padding:16px 25px;border-top:1px solid var(--line)}.buttons small{margin-right:auto}label{display:block;font-weight:550;margin-bottom:15px}label input:not([type=checkbox]),label select{display:block;margin-top:6px;font-weight:400}input[type=checkbox]{accent-color:var(--blue)}.info,.alert{margin:4px 0 15px;padding:13px 14px;background:#f1f5ff;border-radius:9px;color:#485e96;font-size:13px;line-height:1.8}.alert{background:#fff4eb;color:#9d5210}.upload{border:1px dashed #9eacf5;text-align:center;background:#f8faff;border-radius:12px;padding:20px;color:#3d52db;cursor:pointer}.upload svg{width:28px;height:28px;display:block;margin:0 auto 7px}.upload{position:relative}.upload input[type=file]{position:absolute;inset:0;opacity:0;height:100%;width:100%;margin:0;cursor:pointer}.upload:focus-within{outline:2px solid #6980fc}.upload #selected{display:block;overflow-wrap:anywhere}.upload.drag{background:#e1e8ff}
+.cols{align-items:stretch;gap:16px}.cols>*{flex:1;min-width:0}.cols textarea,.preview{height:340px;resize:none;padding:18px;font-weight:400}.preview{overflow:auto;background:#f5f7fc;border-radius:10px;margin-top:6px;overflow-wrap:anywhere}.cols textarea{margin-top:6px;font:14px/1.8 Consolas,"Microsoft YaHei",monospace}.preview h2{margin-bottom:14px}.access{grid-template-columns:1fr 1fr}.user{border-bottom:1px solid var(--line);padding:16px 0;flex-wrap:wrap}.user small{display:block}.choices{display:grid;grid-template-columns:1fr 1fr;gap:6px}.choices label{font-weight:400;margin-bottom:6px}.catalog{display:grid;grid-template-columns:1fr 1fr;gap:14px}.catalog section{padding:10px 14px;background:#f6f8fd;border-radius:12px}.catalog button{display:block;color:#344bc9;text-align:left;white-space:normal;width:100%}.catalog h3{padding:5px 9px}#toast{position:fixed;left:50%;bottom:5vh;transform:translateX(-50%);background:#192740;padding:12px 20px;border-radius:10px;color:white;box-shadow:0 6px 40px #1113;width:max-content;max-width:90vw}#mobile{display:none}
+@media(max-width:1120px){.grid:not(.access){grid-template-columns:190px minmax(0,1fr);gap:14px}.line{grid-template-columns:minmax(0,1fr) 15% 18% 21%}.line>.kind{display:none}.card{padding:14px}.filters input{max-width:205px}}
+@media(max-width:900px){.side{display:none}.grid,.grid:not(.access){grid-template-columns:minmax(0,1fr)}#mobile{display:block}.filters .spacer{display:none}.filters input{flex:1;min-width:150px}main,footer{width:95%}.cols{flex-direction:column}.cols textarea,.preview{height:180px}}
+@media(max-width:670px){.brand{font-size:15px}.brand .muted,.brand b,.account-name,.th,.back{display:none}.tabs{gap:9px}.bar{margin:13px 0;gap:12px}.bar>.row{width:100%;justify-content:flex-end}.btn,.primary,.danger{padding:8px 10px}.card{padding:14px 12px}.line:not(.th){display:flex;flex-wrap:wrap;gap:4px 9px;padding:11px 0}.file{width:100%}.actions{margin-left:auto}.scope small{display:none}.line>.kind{display:block;order:0;color:var(--muted)}.filters input{min-width:100%}.filters{gap:6px}.filters select{padding:7px 3px;font-size:13px}.filters button{padding:5px}.card h2{font-size:16px}.catalog,.choices{grid-template-columns:1fr}.inside{padding:14px}.buttons{padding:12px}.buttons small{width:100%}button{min-height:36px}dialog .heading{padding:12px 15px}.buttons{gap:6px}.buttons button{font-size:13px}.folderpath{display:none}footer{padding-bottom:20px}.user{gap:3px}.user button{padding:6px}.user .row{gap:0}}
+</style>
+<header><div class="brand"><span class="mark" aria-hidden="true">七</span>小七Agent <span class="muted">/</span><b>资料管理</b></div>
+<div class="row"><button class="back" data-do="back">← 返回问答</button><button class="avatar" data-do="profile" aria-label="账号">A</button><button class="btn link" data-do="catalog">弹窗目录</button></div></header>
+<main><div class="bar"><div class="tabs"><button data-do="files" class="on">文档资料</button><button data-do="access">用户与权限</button></div><div class="row" id="tools"><button class="btn" data-do="create">＋ 新建 Markdown</button><button class="primary" data-do="upload">↑ 上传文档</button></div></div>
+<div class="grid" id="files"><aside class="card side"><div class="heading"><h3>文件夹</h3><button data-do="folder" aria-label="新建文件夹" title="新建文件夹">＋</button></div><div id="tree"></div></aside>
+<section class="card"><div class="heading"><div class="row"><button id="mobile" data-do="choose" class="btn">目录</button><h2 id="dir"></h2><button data-do="folderMenu" aria-label="当前目录操作">•••</button></div><small id="count"></small></div>
+<small class="folderpath" id="path"></small><div class="filters"><input type="search" placeholder="搜索当前目录文件名" aria-label="搜索当前目录文件名" id="search"><span class="spacer"></span><select id="kind" aria-label="分类"><option>全部分类</option><option>通用技术</option><option>项目经历</option><option>简历</option><option>一般资料</option></select><select id="status" aria-label="状态"><option>全部状态</option><option>就绪</option><option>解析中</option><option>解析失败</option><option>待向量化</option><option>草稿</option></select><button class="link" data-do="reset">重置</button></div>
+<div class="line th"><span>文件名</span><span class="kind">资料分类</span><span>公开范围</span><span>处理状态</span><span style="text-align:right">操作</span></div><div id="rows"></div></section></div>
+<div class="grid access" id="access" hidden style="display:none"></div></main>
+<footer><span>小七Agent · 湛蓝版交互说明　/　离线示例，提交仅显示预期结果，不上传或保存。</span><button class="link" data-do="catalog">查看所有弹窗 →</button></footer>
+<div class="menu" id="menu" hidden></div><dialog id="dialog" aria-labelledby="title"></dialog><div id="toast" role="status" hidden></div>
+<script>
+const $=s=>document.querySelector(s), D=$('#dialog'), M=$('#menu')
+const icon=(name)=>'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+({folder:'M3 6a2 2 0 012-2h5l3 3h6a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2zM3 10h18',edit:'M4 16L17 3l4 4L8 20l-5 1zM14 6l4 4',upload:'M12 16V3m-5 5 5-5 5 5M3 15v4a2 2 0 002 2h14a2 2 0 002-2v-4'})[name]+'"/></svg>'
+const dirs=['根目录','个人简历','项目经历','订单系统','技术笔记','Java 基础','Redis 缓存','工作笔记']
+const parent=[-1,0,0,2,0,4,4,0],path=i=>i?path(parent[i])+' / '+dirs[i]:'根目录'
+const rows=[
+[6,'缓存雪崩击穿穿透.md','通用技术','继承公开','就绪','ok',''],
+[6,'Redis 热点数据处理.docx','通用技术','公开','就绪','ok',''],
+[6,'Redis 持久化机制.md','通用技术','继承公开','解析中','work',''],
+[6,'分布式锁实践.md','项目经历','私有','待向量化','warn','订单系统'],
+[6,'缓存压测复盘.md','一般资料','私有','草稿','muted',''],
+[6,'Redis 调优记录.docx','通用技术','私有','解析失败','red','无法读取 Word 文件，请检查文档格式。'],
+[0,'资料阅读指南.md','一般资料','私有','就绪','ok',''],
+[1,'个人简历.docx','简历','公开','就绪','ok',''],
+[3,'订单事件去重.md','项目经历','公开','就绪','ok','订单系统'],
+[5,'Java 并发编程.md','通用技术','继承公开','待向量化','warn',''],
+[7,'周会纪要.md','一般资料','私有','草稿','muted','']]
+let dir=6,doc=0,user='lin_yuan',role='管理员',timer,dirty=false
+const btn=(key,label,cls='')=>'<button class="'+cls+'" data-do="'+key+'">'+label+'</button>'
+const buttons=(list)=>list.map(x=>btn(...x)).join('')
+const field=(name,control)=>'<label>'+name+control+'</label>'
+const input=(hint,value='')=>'<input placeholder="'+hint+'" value="'+value+'">'
+const select=(items,value,id='')=>'<select '+(id?'id="'+id+'"':'')+'>'+items.map(x=>'<option '+(x===value?'selected':'')+'>'+x+'</option>').join('')+'</select>'
+const info=(t,warn=false)=>'<div class="'+(warn?'alert':'info')+'">'+t+'</div>'
+const category=(value='一般资料',project='')=>field('资料分类',select(['一般资料','通用技术','项目经历','简历'],value,'cat'))+'<div id="project" '+(value==='项目经历'?'':'hidden')+'>'+field('项目名称 · 必填',input('例如 订单系统',project))+'</div>'
+const checks=(items,active)=>'<div class="choices">'+items.map(x=>'<label><input type="checkbox" '+(active.includes(x)?'checked':'')+'> '+x+'</label>').join('')+'</div>'
+function tree(){return dirs.map((name,i)=>'<button data-dir="'+i+'" style="padding-left:'+(i&&parent[i]?30:10)+'px" class="folder '+(dir===i?'chosen':'')+'">'+icon('folder')+name+'</button>').join('')}
+function draw(){
+ $('#tree').innerHTML=tree()
+ $('#dir').textContent=dirs[dir]
+ $('#dir').title=path(dir);$('#path').textContent=path(dir)
+ let n=0
+ $('#rows').innerHTML=rows.map(([folder,name,kind,scope,state,color,note],i)=>{
+ if(folder!==dir||!name.toLowerCase().includes($('#search').value.toLowerCase().trim())||($('#kind').selectedIndex&&$('#kind').value!==kind)||($('#status').selectedIndex&&$('#status').value!==state))return ''
+ n++;let md=name.endsWith('.md')
+ let quick=state==='待向量化'?btn('vector','重新向量化','link'):state==='解析失败'?btn('retry','重试','link'):md?'<button data-do="editor" aria-label="编辑 '+name+'" title="编辑">'+icon('edit')+'</button>':''
+ return '<div class="line" data-index="'+i+'"><div class="file"><b class="type '+(!md?'word':'')+'">'+(md?'MD':'W')+'</b><div><strong>'+name+'</strong><small class="'+(state==='解析失败'?'red':'')+'">'+note+'</small></div></div><span class="kind">'+kind+'</span><div>'+btn('visibility',scope+' ⌄','scope')+'</div><span class="status '+color+'">'+state+'</span><div class="actions">'+quick+'<button data-do="more" aria-label="'+name+' 更多操作">•••</button></div></div>'
+ }).join('')||'<div class="zero">当前目录没有匹配的文件。<br>'+btn('reset','清除筛选','link')+btn('upload','上传文档','link')+'</div>'
+ $('#count').textContent=n+' 份资料'
+}
+function reset(){$('#kind').selectedIndex=$('#status').selectedIndex=0;$('#search').value='';draw()}
+function access(){
+ $('#access').innerHTML=[['用户','新建用户','newUser',[['admin','管理员 · 启用'],['lin_yuan','面试官 · 启用'],['test_user','面试官 · 停用']]],['角色与资源','新建角色','newRole',[['管理员','admin'],['面试官','interviewer'],['资料维护','editor']]]].map(([title,add,id,items],i)=>'<section class="card"><div class="heading"><h2>'+title+'</h2>'+btn(id,'＋ '+add,'btn')+'</div>'+items.map(([a,b])=>'<div class="user heading" data-person="'+a+'"><div><strong>'+a+'</strong><small>'+b+'</small></div><div class="row">'+(i?btn('permissions','配置权限','link'):btn('assign','分配角色','link')+(b.includes('停用')?btn('enable','启用','link'):btn('disable','停用','red')))+'</div></div>').join('')+'</section>').join('')
+}
+function toast(t){clearTimeout(timer);$('#toast').textContent=t;$('#toast').hidden=false;timer=setTimeout(()=>$('#toast').hidden=true,3200)}
+function menu(el,items){M.innerHTML=buttons(items);M.hidden=false;let r=el.getBoundingClientRect();M.style.left=Math.max(6,Math.min(innerWidth-M.offsetWidth-8,r.right-M.offsetWidth))+'px';M.style.top=(r.bottom+M.offsetHeight<innerHeight?r.bottom+4:Math.max(4,r.top-M.offsetHeight-4))+'px';M.querySelector('button')?.focus()}
+const groups=[['文件夹',['folder','rename','move','folderScope','removeFolder']],['文档',['upload','create','category','visibility','remove']],['编辑与后台任务',['editor','publish','discard','retry','vector']],['用户与权限',['newUser','assign','disable','enable','newRole','permissions']]]
+const names={folder:'新建文件夹',rename:'重命名文件夹',move:'移动文件夹',folderScope:'文件夹公开范围',removeFolder:'删除文件夹',upload:'上传文档',create:'新建 Markdown',category:'修改资料分类',visibility:'文档公开范围',remove:'删除文档',editor:'Markdown 编辑器',publish:'确认发布',discard:'放弃修改',retry:'重试解析',vector:'重新向量化',newUser:'新建用户',assign:'分配角色',disable:'停用用户',enable:'启用用户',newRole:'新建角色',permissions:'配置权限',catalog:'弹窗与操作目录',choose:'选择文件夹'}
+let text='',edName='',result='',edNew=false,lastFocus,dialogKey=''
+function modal(k,el){
+ const [folder,name,kind,visible,state,,note]=rows[doc]
+ let body='',label='',width=496,extra='',danger=false,action='done',cancel='取消',returnEditor=false
+ const target=field('目标文件夹',select(dirs.map((_,i)=>path(i)),path(dir),'destination'))
+ const isFolder=k==='folderScope'
+ const file='<p>'+name+'</p>'
+ const roles=['管理员','面试官','资料维护']
+ result=''
+ switch(k){
+ case 'catalog':
+ width=690;body='<p>选择一个场景查看示例。可关闭窗口后从文件列表和菜单进入相同操作。</p><div class="catalog">'+groups.map(([t,keys])=>'<section><h3>'+t+'</h3>'+keys.map(key=>btn('sample-'+key,names[key]+(['retry','vector'].includes(key)?' · 行内反馈':''))).join('')+'</section>').join('')+'</div>';cancel='关闭';break
+ case 'choose':body=tree();break
+ case 'folder':body=info('父目录　'+path(dir))+field('文件夹名称',input('请输入 1–120 个字符'))+'<p>创建后继承上级文件夹的公开范围。</p>';label='创建文件夹';result='刷新目录树，展开父目录并定位新文件夹。';break
+ case 'rename':body=field('文件夹名称',input('',dirs[dir]))+info('重命名后，子目录和文件均保留。');label='保存';result='更新目录树和路径。';break
+ case 'move':body=info('移动「'+dirs[dir]+'」及所有子项。')+field('移动到',select(dirs.map((_,i)=>path(i)).filter((x,i)=>i!==parent[dir]&&!x.startsWith(path(dir))),path(0)))+info('若继承范围发生变化，确认前需提示新旧可见性，并检查发布权限。',true);label='确认移动';result='移动完成后刷新目录树和文件可见性。';break
+ case 'folderScope':case 'visibility':
+ body=(isFolder?'<p>'+path(dir)+'</p>':file)+field('公开范围',select(['继承上级','公开','私有'],isFolder||visible==='继承公开'?'继承上级':visible,'visibility'))+'<div id="effective"></div>'+info(isFolder?'变更会影响继承该范围的子目录与文件。手动指定范围的子项保留设置。':'私有资料不会参与公开问答。公开后仍需满足解析及发布条件。',true)
+ label='保存范围';result='刷新列表，展示服务端返回的最终可见性。';break
+ case 'removeFolder':body='<h3>确认删除「'+dirs[dir]+'」？</h3>'+info('内部文档与子文件夹移到「'+path(parent[dir])+'」。请检查上一级的公开范围。',true);danger=true;label='确认删除文件夹';result='返回上一级目录并保留子项。';break
+ case 'upload':width=536;body='<label class="upload">'+icon('upload')+'<span id="selected">选择文件或拖动到这里</span><small>单个 .md 或 .docx，最大 10 MB</small><input type="file" accept=".docx,.md" aria-label="选择一个本地示例文件"></label>'+target+category()+'<div id="initial"></div><p>Markdown 中的语雀图片会自动交给 DeepSeek 识别。启用向量化时，相关文本会发送给 Embedding 服务。</p>';label='上传文档';result='上传受理后关闭弹窗，文件行显示「排队中」，后台继续解析。';break
+ case 'create':body=target+field('文件名',input('例如 Redis 读写一致性，可省略 .md'))+category()+info('先创建空白草稿，进入编辑器后可继续写入。');label='创建并编辑';action='fresh';break
+ case 'category':body=file+category(kind,kind==='项目经历'?note:'')+info('选择「项目经历」需填写项目名称。简历用于个人经历类问答，不参与普通向量检索。');label='保存分类';result='刷新文档分类和项目名称。';break
+ case 'remove':body='<h3>确认删除「'+name+'」？</h3>'+info('此操作不可撤销。文档、草稿、检索片段与关联图片将被删除，后续问答不再使用这份资料。',true);danger=true;label='确认删除文档';result='接口成功后移除文件行并刷新列表。';break
+ case 'editor':
+ width=1050;body='<div class="heading"><h3 id="edName"></h3><small id="size"></small></div><p>'+path(dir)+'</p><div class="cols"><div>Markdown 正文<textarea id="body" aria-label="Markdown 正文" placeholder="输入 Markdown 正文"></textarea></div><div>效果预览<div class="preview"></div></div></div><div style="margin-top:12px">'+info(edNew?'在线创建的普通笔记发布时会公开。仅自己留存请使用「保存草稿」。':'上传的文档发布时沿用原有公开范围。草稿不会替换当前检索版本。')+'</div>'
+ extra=btn('draft','保存草稿','btn');label='保存并发布';action='publish';cancel='关闭';break
+ case 'publish':body='<h3 id="edName"></h3>'+info(edNew?'此版本将公开。在私有目录内发布在线新建的非简历文档也可能改成公开。':'本次更新沿用上传文档原有的公开范围。发布后会更新检索内容。',true)+'<p>如果需要后台解析，请以文件行的状态为准。</p>';label=edNew?'确认公开并发布':'确认发布';returnEditor=true;result='根据接口响应提示「已发布」或「已提交发布，正在后台解析」。';break
+ case 'discard':body='<h3>放弃未保存的修改？</h3><p>返回编辑器可以继续修改。放弃后，已保存的草稿仍保留。</p>';label='放弃修改';danger=true;returnEditor=true;result='关闭编辑器，保留上次保存的版本。';break
+ case 'newUser':body=field('用户名',input('字母、数字、下划线、短横线或点'))+field('初始密码','<input type="password" autocomplete="off" placeholder="12–128 个字符，请勿填写真实密码">')+field('初始角色',select(roles,'面试官'));label='创建用户';result='刷新用户列表。';break
+ case 'assign':body='<p>用户　'+user+'</p>'+checks(roles,[user==='admin'?'管理员':'面试官'])+info('可选择多个角色。至少保留一个启用的管理员。');label='保存角色';result='角色变更后刷新用户列表。';break
+ case 'disable':case 'enable':danger=k==='disable';body='<h3>'+names[k]+'「'+user+'」？</h3>'+info(danger?'停用将撤销此用户的登录会话，保留其账号和历史数据。最后一个启用的管理员受保护。':'用户可以重新登录，已撤销的会话不会恢复。',danger);label=danger?'确认停用':'确认启用';result='刷新账号状态。';break
+ case 'newRole':body=field('角色名称',input('例如 资料维护'))+field('角色编码',input('例如 editor'))+info('使用小写字母开头，可包含小写字母、数字、下划线和短横线。');label='创建角色';result='创建后从角色行进入「配置权限」。';break
+ case 'permissions':{
+ const list=['使用问答','查看资料','创建文件夹','重命名与移动文件夹','删除文件夹','上传与重试','编辑与向量化','删除资料','发布与公开范围','管理用户与角色']
+ body='<p>角色　'+role+'</p>'+checks(list,role==='管理员'?list:role==='面试官'?[list[0]]:list.slice(1,7))+info('调整会影响该角色下的所有用户。管理员必须保留用户与角色管理权限。');label='保存权限';result='刷新角色的权限数量。';break}
+ default:return
+ }
+ dialogKey=k
+ if(!D.open)lastFocus=el
+ D.style.width='min('+width+'px,94vw)'
+ D.innerHTML='<div class="heading"><h2 id="title">'+names[k]+'</h2><button data-do="close" aria-label="关闭">✕</button></div><div class="inside">'+body+'</div><div class="buttons"><small>离线示例</small>'+btn('close',returnEditor?'继续编辑':cancel,'btn')+extra+(label?btn(action,label,danger?'danger':'primary'):'')+'</div>'
+ if(!D.open)D.showModal();$('#toast').hidden=true
+ if($('#edName'))$('#edName').textContent=edName
+ if(k==='editor'){$('#body').value=text;preview()}
+ if(k==='permissions'&&role==='管理员')D.querySelector('.choices label:last-child input').disabled=true
+ if($('#visibility'))effective()
+ if($('#initial')){initial();D.querySelector('[data-do=done]').disabled=true}
+ D.querySelector('input:not([type=file]),select,textarea,.inside button,.buttons button')?.focus()
+}
+function effective(){
+ let v=$('#visibility').value
+ let value=v==='继承上级'?([4,5,6].includes(dialogKey==='folderScope'?parent[dir]:dir)?'公开':'私有'):v
+ $('#effective').innerHTML=info('保存后预计生效　'+value+'　·　以服务端结果为准')
+}
+function initial(){let i=$('#destination').selectedIndex;$('#initial').innerHTML=info('本例有发布权限，上传时继承目录范围。预计'+([4,5,6].includes(i)?'公开':'私有')+'。无发布权限时强制私有。',[4,5,6].includes(i))}
+function preview(){
+ text=$('#body').value;$('#size').textContent=new TextEncoder().encode(text).length+' B / 1 MB'
+ let out=$('.preview');out.replaceChildren()
+ for(let line of text.split('\n')){let node=document.createElement(line.startsWith('# ')?'h2':line.startsWith('## ')?'h3':'p');node.textContent=line.replace(/^#{1,2} /,'');out.append(node)}
+ D.querySelector('[data-do=publish]').disabled=!text.trim()
+}
+function done(message){if(D.open)D.close();dirty=false;lastFocus?.focus();if(message)toast('示例 · '+message)}
+function closeModal(){if(dialogKey==='discard'||dialogKey==='publish')return modal('editor');if(dialogKey==='editor'&&dirty)return modal('discard');done()}
+D.oncancel=e=>{e.preventDefault();closeModal()}
+D.oninput=e=>{if(e.target.id==='body'){dirty=true;preview()}}
+D.onchange=e=>{
+ if(e.target.type==='file'){
+  const f=e.target.files[0],valid=f&&f.size>0&&f.size<=10485760&&/\.(md|docx)$/i.test(f.name)
+  $('#selected').textContent=!f?'选择文件或拖动到这里':valid?f.name+' · '+Math.ceil(f.size/1024)+' KB':'请选择符合要求的非空文档'
+  D.querySelector('[data-do=done]').disabled=!valid
+ }
+if(e.target.id==='cat')$('#project').hidden=e.target.value!=='项目经历';if(e.target.id==='visibility')effective();if(e.target.id==='destination'&&$('#initial'))initial()}
+function act(k,b){
+ if(k.startsWith('sample-')){
+   k=k.slice(7);dir=6;doc=k==='retry'?5:k==='vector'?3:0;user='lin_yuan';role='管理员';reset()
+   if(['newUser','assign','disable','enable','newRole','permissions'].includes(k)){act('access');if(k==='enable')user='test_user'}else act('files')
+   if(k==='publish'||k==='discard'){edName='缓存压测复盘.md';edNew=true;text='# 缓存压测复盘\n\n新增一条并发测试记录。';dirty=true}
+ }
+ const root=dir===0
+ switch(k){
+ case 'files':case 'access':{
+   const a=k==='access'
+   $('#access').style.display=a?'grid':'none';$('#access').hidden=!a;$('#files').style.display=a?'none':'grid';$('#tools').style.display=a?'none':'flex'
+   document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x.dataset.do===k));if(a)access();return}
+ case 'back':return toast('示例 · 返回面试问答，优先恢复原会话。')
+ case 'profile':return menu(b,[['back','返回问答'],['logout','退出登录']])
+ case 'logout':return toast('示例 · 退出登录并返回访客首页。')
+ case 'reset':return reset()
+ case 'folderMenu':return menu(b,root?[['folder','新建文件夹']]:[['folder','新建子文件夹'],['rename','重命名'],['move','移动到…'],['folderScope','公开范围'],['removeFolder','删除文件夹','red']])
+ case 'more':{
+  let items=[],r=rows[doc]
+  if(r[1].endsWith('.md'))items.push(['editor','编辑 Markdown'])
+  if(r[4]!=='解析中')items.push(['category','修改分类'])
+  items.push(['visibility','公开范围'],['remove','删除文档','red']);return menu(b,items)}
+ case 'close':return closeModal()
+ case 'done':return done(result)
+ case 'retry':case 'vector':return done(k==='retry'?'无需弹窗。受理后显示「解析排队中」，失败原因更新在原行。':'无需弹窗。受理后显示「向量化排队中」，按钮暂时隐藏。')
+ case 'editor':edName=rows[doc][1];edNew=rows[doc][4]==='草稿';dirty=false;text='# '+edName.replace(/\.md$/,'')+'\n\n## 处理方案\n\n通过互斥锁控制热点数据的重建，避免同一时刻大量请求访问数据库。';break
+ case 'fresh':edName=D.querySelector('input').value.trim()||'新文档';if(!edName.endsWith('.md'))edName+='.md';text='';dirty=false;edNew=true;dir=$('#destination').selectedIndex;reset();return modal('editor')
+ case 'draft':dirty=false;return done('保存草稿，保留上一次发布的检索内容。')
+ }
+ modal(k,b)
+}
+document.addEventListener('click',e=>{
+ let b=e.target.closest('button');M.hidden=true;if(!b)return
+ if(b.hasAttribute('data-dir')){dir=Number(b.dataset.dir);reset();if(D.open)done();return}
+ let row=b.closest('[data-index]');if(row)doc=Number(row.dataset.index)
+ let p=b.closest('[data-person]');if(p){if(b.dataset.do==='permissions')role=p.dataset.person;else user=p.dataset.person}
+ if(b.dataset.do)act(b.dataset.do,b)
+})
+document.onkeydown=e=>{if(e.key==='Escape')M.hidden=true}
+window.onresize=()=>M.hidden=true
+window.addEventListener('scroll',()=>M.hidden=true,true)
+$('#search').oninput=draw;$('#kind').onchange=draw;$('#status').onchange=draw
+draw()
+const start=location.hash.slice(1)
+if(start==='access')act('access');else if(start==='catalog')modal('catalog');else if(Object.hasOwn(names,start)&&start!=='choose')act('sample-'+start)
+</script>
+</html>

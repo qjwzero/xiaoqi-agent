@@ -6,9 +6,10 @@ import { Chat } from './chat'
 import { GuestChat } from './guest-chat'
 import './styles.css'
 
-function AccountDialog({ changing, initialRegistration = false, connectionError, onAccess, onLogout, onDismiss }: {
+function AccountDialog({ changing, initialRegistration = false, library = false, connectionError, onAccess, onLogout, onDismiss }: {
   changing: boolean
   initialRegistration?: boolean
+  library?: boolean
   connectionError: string
   onAccess: (access: Access) => void
   onLogout: () => Promise<void>
@@ -70,7 +71,7 @@ function AccountDialog({ changing, initialRegistration = false, connectionError,
     }
   }
 
-  return <dialog ref={dialog} className="account-dialog" aria-labelledby="account-title"
+  return <dialog ref={dialog} className={`account-dialog${library ? ' admin-ui admin-account-dialog' : ''}`} aria-labelledby="account-title"
     onCancel={event => { event.preventDefault(); if (!pending) onDismiss?.() }}>
     <form key={mode} className="stack" onSubmit={submit} aria-busy={pending}>
       <div className="section-heading">
@@ -156,12 +157,24 @@ function App() {
 
   if (loading || (!access?.username && isLibrary) || access?.must_change_password) {
     return <>
-      <div className="account-background" aria-hidden="true">
+      {isLibrary ? <div className="admin-ui admin-account-background" aria-hidden="true">
+        <header className="admin-header">
+          <div className="admin-header-inner">
+            <div className="admin-brand"><span className="admin-mark">七</span>
+              {document.title}<span className="muted">/</span><span>资料管理</span></div>
+            <span className="admin-avatar">•••</span>
+          </div>
+        </header>
+        <div className="admin-main admin-library-grid">
+          <aside className="admin-card admin-folders"><div/><div/><div/></aside>
+          <section className="admin-card"><div/><div/><div/><div/></section>
+        </div>
+      </div> : <div className="account-background" aria-hidden="true">
         <aside><div/><div/><div/></aside>
-        <section><header>{isLibrary ? '资料管理' : document.title}</header><div/><div/></section>
-      </div>
+        <section><header>{document.title}</header><div/><div/></section>
+      </div>}
       {loading ? <p className="account-loading" role="status">正在读取登录状态…</p>
-        : <AccountDialog changing={!!access?.must_change_password} connectionError={error}
+        : <AccountDialog changing={!!access?.must_change_password} library={isLibrary} connectionError={error}
           onAccess={acceptAccess} onLogout={logout}/>}
     </>
   }
@@ -178,23 +191,23 @@ function App() {
     return <Chat account={access.username} canManage={canManage} accountError={error} onLogout={() => void logout()}/>
   }
 
+  if (isLibrary) return <Admin access={access} accountError={error} onLogout={() => void logout()}/>
+
   return <>
     <header className="site-header">
       <div className="header-inner">
         <a className="brand" href="/">{document.title}</a>
         <nav className="row" aria-label="主要导航">
-          {access.resources.includes('chat:use') && <a href="/">问答</a>}
-          {canManage && <a href="/library" aria-current={isLibrary ? 'page' : undefined}>资料管理</a>}
+          {canManage && <a href="/library">资料管理</a>}
           <span className="account">{access.username}</span>
           <button className="quiet" onClick={() => void logout()}>退出</button>
         </nav>
       </div>
     </header>
     <main>
-      <h1>{isLibrary ? '资料管理' : document.title}</h1>
+      <h1>{document.title}</h1>
       {error && <p className="error" role="alert">{error}</p>}
-      {isLibrary && canManage ? <Admin access={access}/>
-        : <div className="panel">{isLibrary ? '当前账号没有资料管理权限。' : '当前账号没有问答权限。'}</div>}
+      <div className="panel">当前账号没有问答权限。</div>
     </main>
   </>
 }

@@ -335,7 +335,7 @@ export function Chat({ account, canManage, accountError, onLogout }: ChatProps) 
           onClick={() => void loadSessions(offset).catch(err => setError(errorText(err)))}>加载更多会话</button>}
       </div>
       <nav className="chat-account" aria-label="账号与资料">
-        {canManage && <a href="/library">资料管理</a>}
+        {canManage && <a href={sessionId ? `/library?session=${encodeURIComponent(sessionId)}` : '/library'}>资料管理</a>}
         <div className="chat-account-line"><span>{account}</span>
           <button type="button" className="chat-text-button" onClick={onLogout}>退出</button></div>
       </nav>

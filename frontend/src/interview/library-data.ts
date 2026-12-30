@@ -1,3 +1,15 @@
+export type ProcessSummary = {
+  status: 'processing' | 'ready' | 'warning' | 'failed'
+  stage?: string
+  image_total?: number
+  images?: {success: number; failed: number; skipped: number; pending: number}
+  vectors?: {target: number; text: number; image: number}
+}
+
+export const processStages: Record<string, string> = {
+  reading: '正文解析', images: '图片识别', vectors: '向量化和向量入库', storage: '保存处理结果',
+}
+
 export type Visibility = 'inherit' | 'public' | 'private'
 export type Folder = {
   id: string
@@ -23,6 +35,7 @@ export type LibraryDocument = {
   uploaded: boolean
   has_draft: boolean
   error?: string
+  process?: ProcessSummary | null
 }
 
 export type LibraryAction =

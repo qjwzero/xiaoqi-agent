@@ -5,6 +5,7 @@ import { canMoveFolder, folderPath, folderPublic, scopeText,
   type Folder, type LibraryAction, type LibraryDocument } from './library-data'
 import { LibraryDialog } from './library-dialog'
 import { MarkdownEditor } from './markdown-editor'
+import { DocumentReport, processingLabel } from './document-report'
 
 const parseState = { pending: '解析排队中', processing: '解析中', ready: '就绪', failed: '解析失败' }
 const vectorState = { pending: '向量化排队中', processing: '向量化处理中', failed: '向量化失败' }
@@ -73,6 +74,7 @@ export function Library({ permissions, requestedAction, onActionConsumed }: {
   const [error, setError] = useState('')
   const [folderError, setFolderError] = useState('')
   const [listError, setListError] = useState('')
+  const [reportDoc, setReportDoc] = useState<LibraryDocument | null>(null)
   const [dialog, setDialog] = useState<LibraryAction | null>(null)
   const [editor, setEditor] = useState<{ id: string; isPublic: boolean } | null>(null)
   const [dragging, setDragging] = useState<string | null>(null)
@@ -245,7 +247,7 @@ export function Library({ permissions, requestedAction, onActionConsumed }: {
         <span className={`admin-file-type${markdown ? '' : ' word'}`} aria-hidden="true">{markdown ? 'MD' : 'W'}</span>
         <div><strong>{doc.filename}</strong>
           {doc.project_name && doc.kind === 'project' && <small className="muted">{doc.project_name}</small>}
-          {doc.error && <small className="admin-red">{doc.error}</small>}
+          {doc.error && <small className={doc.status === 'failed' ? 'admin-red' : 'admin-process-warning'}>{doc.error}</small>}
           {doc.vector_error && <small className="admin-red">{doc.vector_error}</small>}
         </div>
       </div>
@@ -254,7 +256,8 @@ export function Library({ permissions, requestedAction, onActionConsumed }: {
         aria-label={`${doc.filename}的公开范围，${visibility}`} onClick={() => open('visibility')}>
         {visibility} <span aria-hidden="true">⌄</span></button> : <span>{visibility}</span>}</div>
       <div className="admin-file-status">
-        <span className={`admin-status ${doc.status === 'ready' && documentState(doc) === '草稿' ? 'draft' : doc.status}`}>{documentState(doc)}</span>
+        <span className={`admin-status ${doc.status === 'ready' && doc.process?.status === 'warning' ? 'warning'
+          : doc.status === 'ready' && documentState(doc) === '草稿' ? 'draft' : doc.status}`}>{processingLabel(doc) ?? documentState(doc)}</span>
         {doc.vector_status && <span className={`admin-status ${doc.vector_status}`}>{vectorState[doc.vector_status]}</span>}
         {!doc.vector_status && doc.can_vectorize && <span className="admin-status warning">待向量化</span>}
         {doc.has_draft && (doc.published || doc.uploaded) && <small className="muted">另有草稿</small>}
@@ -266,9 +269,10 @@ export function Library({ permissions, requestedAction, onActionConsumed }: {
           {busy ? '提交中…' : canRetry ? '重试' : '重新向量化'}</button>}
         {primaryEdit && <button className="admin-icon-button" type="button" onClick={edit} title="编辑 Markdown"
           aria-label={`编辑 ${doc.filename}`}>✎</button>}
-        {((canEdit && !primaryEdit) || canCategorize || canPublish || canDelete) &&
+        {(can('library:read') || (canEdit && !primaryEdit) || canCategorize || canPublish || canDelete) &&
           <ActionMenu disabled={busy} label={`${doc.filename} 更多操作`}>
             {canEdit && !primaryEdit && <button type="button" onClick={edit}>编辑 Markdown</button>}
+            {can('library:read') && <button type="button" onClick={() => setReportDoc(doc)}>查看处理报告</button>}
             {canCategorize && <button type="button" disabled={!canChangeCategory}
               title={canChangeCategory ? undefined : '请等文档解析结束'} onClick={() => open('category')}>
               {canChangeCategory ? '修改分类' : '修改分类（解析中）'}</button>}
@@ -361,6 +365,8 @@ export function Library({ permissions, requestedAction, onActionConsumed }: {
         if (result.editorId) setEditor({ id: result.editorId, isPublic: folderPublic(byId, result.folder ?? null) })
         refreshRows()
       }}/>}
+    {reportDoc && <DocumentReport key={reportDoc.id} doc={docs?.find(doc => doc.id === reportDoc.id) ?? reportDoc}
+      onClose={() => setReportDoc(null)}/>}
     {editor && <MarkdownEditor documentId={editor.id} path={folderPath(byId, folder)} isPublic={editor.isPublic}
       canPublish={canPublish} onClose={() => setEditor(null)} onChange={refreshRows}/>}
   </>

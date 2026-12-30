@@ -280,3 +280,17 @@
   .admin-editor-layout[data-pane=body] .admin-editor-preview, .admin-editor-layout[data-pane=preview] .admin-editor-body { display: none; }
   .admin-dialog-header, .admin-dialog-body, .admin-dialog-actions { padding-inline: 0.85rem; }
 }
+
+.admin-ui .admin-process-warning { color: #85470c; }
+.admin-report-name { margin: 0; }
+.admin-report-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 0.65rem;
+  margin: 0;
+}
+.admin-report-metrics div { border: 1px solid #dce5f7; border-radius: 0.55rem; padding: 0.55rem 0.7rem; }
+.admin-report-metrics dt { font-size: 0.82rem; color: var(--muted); }
+.admin-report-metrics dd { margin: 0.15rem 0 0; font-weight: 600; }
+.admin-dialog-body section h3 { font-size: 0.98rem; margin: 0 0 0.35rem; }
+.admin-dialog-body section ul { margin-block: 0; padding-inline-start: 1.35rem; }

@@ -1,8 +1,11 @@
 """Image evidence for Markdown uploads and permission-checked previews."""
 
+import asyncio
 import base64
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from html.parser import HTMLParser
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -15,11 +18,13 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 from app.llm import ModelClient, ModelError
 from .auth import database
 from .database import Database
+from .processing import ProcessingSettings
 from .visibility import FOLDER_VISIBILITY, SEARCHABLE_DOCUMENT
 
 
 router = APIRouter(prefix="/api/evidence-images")
 YUQUE_CDN = "cdn.nlark.com"
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
 MARKDOWN_IMAGE = re.compile(
     r"(?P<code>`+)[^\n]*?(?P=code)(?!`)"
     r"|(?P<html><img(?=\s|/?>)(?:[^<>'\"]|'[^']*'|\"[^\"]*\")*>)"
@@ -109,7 +114,11 @@ class ImageReader:
             media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if media_type not in ("image/png", "image/jpeg", "image/webp"):
                 raise ImageInputError("图片格式须为 PNG、JPEG 或 WebP。")
-            data = await response.aread()
+            data = bytearray()
+            async for block in response.aiter_bytes(chunk_size=64 * 1024):
+                if len(data) + len(block) > MAX_IMAGE_BYTES:
+                    raise ImageInputError("单张图片大小超过 16 MiB。")
+                data.extend(block)
         if media_type == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
             pass
         elif media_type == "image/jpeg" and data.startswith(b"\xff\xd8\xff"):
@@ -120,7 +129,93 @@ class ImageReader:
             raise ImageInputError("图片格式须为 PNG、JPEG 或 WebP。")
         image = f"data:{media_type};base64," + base64.b64encode(data).decode("ascii")
         description = await self.model.json(ImageDescription, IMAGE_PROMPT, "识别这张图片。", image_url=image)
-        return ImageEvidence(media_type, data, description)
+        return ImageEvidence(media_type, bytes(data), description)
+
+
+@dataclass(frozen=True)
+class StoredImage:
+    media_type: str
+    path: Path
+    description: ImageDescription
+
+
+@dataclass(frozen=True)
+class ImageOutcome:
+    number: int
+    ref: ImageReference
+    status: str
+    reason: str | None = None
+    image: StoredImage | None = None
+    stage: str = "recognition"
+    stop_batch: bool = False
+
+
+async def read_document_images(
+    reader: ImageReader, refs: list[ImageReference], directory: Path, settings: ProcessingSettings,
+    deadline: float, on_progress: Callable[[list[ImageOutcome]], Awaitable[None]] | None = None,
+) -> list[ImageOutcome]:
+    async def read(number, ref):
+        try:
+            async with asyncio.timeout(settings.image_timeout):
+                image = await reader.read(ref.url)
+                path = directory / str(number)
+                path.write_bytes(image.content)
+                return ImageOutcome(number, ref, "success",
+                                    image=StoredImage(image.media_type, path, image.description))
+        except ImageInputError as exc:
+            return ImageOutcome(number, ref, "skipped", str(exc))
+        except httpx.HTTPStatusError as exc:
+            return ImageOutcome(number, ref, "failed", f"图片下载失败（HTTP {exc.response.status_code}）。")
+        except (httpx.TimeoutException, TimeoutError):
+            return ImageOutcome(number, ref, "failed", "图片处理超时。")
+        except httpx.HTTPError:
+            return ImageOutcome(number, ref, "failed", "图片下载失败。")
+        except ModelError as exc:
+            return ImageOutcome(number, ref, "failed", str(exc), stage="recognition",
+                                stop_batch=exc.code in ("model_auth", "model_rate_limit"))
+        except OSError:
+            return ImageOutcome(number, ref, "failed", "图片临时存储失败。")
+
+    outcomes = {}
+    waiting = iter(enumerate(refs, 1))
+    running = set()
+    stop_reason = None
+    rate_errors = 0
+    loop = asyncio.get_running_loop()
+    try:
+        while stop_reason is None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            while len(running) < settings.image_concurrency:
+                item = next(waiting, None)
+                if item is None:
+                    break
+                running.add(asyncio.create_task(read(*item)))
+            if not running:
+                break
+            done, running = await asyncio.wait(running, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            for task in done:
+                result = task.result()
+                outcomes[result.number] = result
+                if result.stop_batch:
+                    rate_errors += 1
+                    if rate_errors >= max(2, settings.image_concurrency):
+                        stop_reason = "图片模型持续限流或认证失败，停止处理剩余图片。"
+                elif result.status == "success":
+                    rate_errors = 0
+            if on_progress is not None:
+                await on_progress(list(outcomes.values()))
+    finally:
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+    return [outcomes.get(number) or ImageOutcome(
+        number, ref, "skipped", stop_reason or "图片处理时间预算已用完。",
+    ) for number, ref in enumerate(refs, 1)]
 
 
 @router.get("/{image_id}")

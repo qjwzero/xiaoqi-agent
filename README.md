@@ -14,7 +14,7 @@ python -m pip install -r requirements.txt
 
 默认使用旧数据治理 Agent 的配置，接口为 `https://api.deepseek.com/chat/completions`，模型为 `deepseek-flash`。本机已有 `SPRING_AI_OPENAI_API_KEY` 时可直接复用。否则，把 `backend/.env.example` 复制为 `backend/.env`，在其中填入 `DEEPSEEK_API_KEY`。如需覆盖已有的密钥，可为本服务配置 `AGENT_API_KEY`。密钥只由后端读取，`.env` 已加入忽略规则。
 
-本地后端通过 SSH 转发 `127.0.0.1:13316` 连接腾讯云 MySQL 的 `website-dev`，和线上 dev 共用开发数据。在 `backend/.env` 纳入 `backend/.env.example` 的开发配置并填写本地 dev 数据库账号密码。首次迁移还需配置 `ADMIN_BOOTSTRAP_PASSWORD` 初始化 `admin`，首次登录需修改初始密码。从 `backend` 使用仅对 `website-dev` 有建表和改表权限的账号执行迁移，可设置 `MYSQL_MIGRATION_USER` 与 `MYSQL_MIGRATION_PASSWORD` 临时覆盖应用账号。新版需要迁移至版本 13。数据库已完成迁移时可直接启动本地后端。
+本地后端通过 SSH 转发 `127.0.0.1:13316` 连接腾讯云 MySQL 的 `website-dev`，和线上 dev 共用开发数据。在 `backend/.env` 纳入 `backend/.env.example` 的开发配置并填写本地 dev 数据库账号密码。首次迁移还需配置 `ADMIN_BOOTSTRAP_PASSWORD` 初始化 `admin`，首次登录需修改初始密码。从 `backend` 使用仅对 `website-dev` 有建表和改表权限的账号执行迁移，可设置 `MYSQL_MIGRATION_USER` 与 `MYSQL_MIGRATION_PASSWORD` 临时覆盖应用账号。新版需要迁移至版本 14。数据库已完成迁移时可直接启动本地后端。
 
 ```sh
 python -m interview_preview.migrate
@@ -38,6 +38,10 @@ npm run dev
 匿名试问和账号问答均检索公开的就绪文档。文档和文件夹可以显式公开、设为私有或继承上一级。开发环境的上传原件、在线 Markdown 草稿和发布正文存入 `website-dev`。生产环境的上传原件存入文档卷。生产前端构建可用 `npm run build` 验证。
 
 上传 Markdown 后会自动检测图片，将来自 `cdn.nlark.com` 的 HTTPS 图片交给当前 DeepSeek 识别。支持 PNG、JPEG、WebP。同一份文件的正文、图片和向量解析共用 30 分钟任务期限。识别后的文字保留所在章节并参与 BM25 检索。最终回复引用图片片段时，在「资料出处」展示缩略图并可打开原图。图像读取随文档公开范围生效。此前未生成图片证据的资料可以重新上传。
+
+普通文档解析完成需要 MySQL 和 Qdrant 都写入成功。简历沿用全文检索。公开与私有资料都生成向量，问答只召回 MySQL 允许检索的文档。向量同步会就地补齐历史 Payload 的文档 ID，并继续使用 MySQL 向量缓存恢复缺失点。升级后台任务前，请统一使用同一开发库及开发 Collection 的后端版本，避免旧同步逻辑清理私有向量。
+
+图片默认并发 3，单张最多 60 秒，图片识别阶段最多 20 分钟，整篇文档仍受 30 分钟任务期限约束。失败图片会记录在资料页「查看处理报告」中，有效正文继续向量化。每张图片的下载上限为 16 MiB，成功的图片暂存到磁盘后逐张入库。报告保留最近一次解析结果。通过 Compose 或后端的 .env 文件可配置以上时间和并发。
 
 ## 发布镜像
 
@@ -122,7 +126,7 @@ CREATE USER 'interview_qa_dev'@'<Docker 网络 CIDR>' IDENTIFIED BY '<dev 密码
 GRANT SELECT, INSERT, UPDATE, DELETE ON `website-dev`.* TO 'interview_qa_dev'@'<Docker 网络 CIDR>';
 ```
 
-部署命令使用 dev 项目名和三份 Compose 文件。共享库已达到版本 13 时，拉取镜像后直接启动。
+部署命令使用 dev 项目名和三份 Compose 文件。共享库已达到版本 14 时，拉取镜像后直接启动。
 
 ```sh
 docker login ccr.ccs.tencentyun.com
@@ -131,7 +135,7 @@ docker compose -p interview-dev -f compose.yaml -f compose.mysql.yaml -f compose
 curl -fsS http://127.0.0.1:8081/health
 ```
 
-如果 `website-dev` 尚未迁移到版本 13，在拉取镜像后、启动前运行下面的命令。使用有该库 DDL 权限的账号通过 `MYSQL_MIGRATION_USER` 和 `MYSQL_MIGRATION_PASSWORD` 临时授权。空库首次初始化需要 `ADMIN_BOOTSTRAP_PASSWORD`。
+如果 `website-dev` 尚未迁移到版本 14，在拉取镜像后、启动前运行下面的命令。使用有该库 DDL 权限的账号通过 `MYSQL_MIGRATION_USER` 和 `MYSQL_MIGRATION_PASSWORD` 临时授权。空库首次初始化需要 `ADMIN_BOOTSTRAP_PASSWORD`。
 
 ```sh
 docker compose -p interview-dev -f compose.yaml -f compose.mysql.yaml -f compose.dev.yaml run --rm --no-deps \

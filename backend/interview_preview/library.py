@@ -1,7 +1,10 @@
 """Folder management, bounded uploads and a durable document parser."""
 
 import asyncio
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 import hashlib
+import json
 import logging
 import re
 from collections.abc import Iterator
@@ -26,8 +29,10 @@ from lxml.etree import XMLSyntaxError
 from app.llm import ModelError
 from .auth import Principal, database, require
 from .database import Database
-from .document_images import ImageEvidence, ImageInputError, ImageReader, ImageReference, extract_images
-from .hybrid import VECTOR_FAILURES, VectorSearch
+from .document_report import ProcessingReport, report_summary, save_checkpoint
+from .document_images import ImageOutcome, ImageReader, ImageReference, extract_images, read_document_images
+from .processing import ProcessingSettings, SPOOL_PREFIX, SPOOL_ROOT
+from .hybrid import SYNC_BATCH, VECTOR_FAILURES, VectorSearch
 from .retrieval import Evidence
 from .visibility import (DOCUMENT_VISIBILITY, FOLDER_VISIBILITY, Visibility,
                          folder_is_public, invalidate_index)
@@ -38,8 +43,7 @@ logger = logging.getLogger(__name__)
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_MARKDOWN_BYTES = 1024 * 1024
 MAX_WORD_BYTES = 50 * 1024 * 1024
-DOCUMENT_TIMEOUT_SECONDS = 30 * 60
-DOCUMENT_TIMEOUT_MESSAGE = "解析超时，单份文档最多处理 30 分钟。请重试或拆分文件。"
+DOCUMENT_TIMEOUT_MESSAGE = "解析超过单份文档的处理期限，请重试或拆分文件。"
 CHUNK_SIZE = 1600
 CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 LINE_BOUNDARY = re.compile(r"(?<=\n)")
@@ -279,12 +283,31 @@ def documents(request: Request, folder_id: UUID | None = None, store: Database =
                    ({EDITABLE_MARKDOWN}) AS editable, d.storage_key IS NOT NULL AS uploaded,
                    d.vector_status, d.vector_error, (%s AND {CAN_VECTORIZE}) AS can_vectorize,
                    NOT (BINARY d.markdown_draft <=> BINARY d.markdown_published) AS has_draft,
-                   IF(d.markdown_draft IS NULL, d.status = 'ready' AND {DOCUMENT_VISIBILITY}, d.published) AS published
+                   IF(d.markdown_draft IS NULL, d.status = 'ready' AND {DOCUMENT_VISIBILITY}, d.published) AS published,
+                   JSON_REMOVE(d.process_report, '$.image_errors', '$.stages_ms') AS process_report
             FROM document d LEFT JOIN folder_visibility f ON f.id = d.folder_id
             WHERE d.folder_id <=> %s AND d.status <> 'deleting' ORDER BY d.created_at DESC, d.id
         """, (vector_enabled, str(folder_id) if folder_id else None))
         flags = ("published", "is_public", "editable", "has_draft", "uploaded", "can_vectorize")
-        return [{**row, **{key: bool(row[key]) for key in flags}} for row in cur.fetchall()]
+        rows = cur.fetchall()
+        for row in rows:
+            report_summary(row)
+            row.update({key: bool(row[key]) for key in flags})
+        return rows
+
+
+@router.get("/documents/{document_id}/report", dependencies=[Depends(require("library:read"))])
+def document_report(document_id: UUID, store: Database = Depends(database)):
+    with store.transaction() as cur:
+        cur.execute("""
+            SELECT filename, size_bytes, process_report FROM document
+            WHERE id = %s AND status <> 'deleting'
+        """, (str(document_id),))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "资料不存在。")
+    report = row.pop("process_report")
+    return {**row, "report": json.loads(report) if report else None}
 
 
 def save_upload(store: Database, path: Path | None, filename: str, extension: str, data: bytes,
@@ -570,7 +593,7 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate, request: Request,
             cur.execute("""
                 UPDATE document SET markdown_published = %s, published = TRUE, visibility = %s, status = %s,
                   analyze_images = analyze_images OR %s, vector_requested = %s,
-                  error = NULL, vector_status = NULL, vector_error = NULL, lease_token = NULL, lease_until = NULL
+                  error = NULL, process_report = NULL, vector_status = NULL, vector_error = NULL, lease_token = NULL, lease_until = NULL
                 WHERE id = %s
             """, (payload.body, visibility, "parse_pending" if queued else "ready",
                   analyze_images, vector_requested, identifier))
@@ -587,7 +610,7 @@ def save_markdown(document_id: UUID, payload: MarkdownUpdate, request: Request,
 def retry(document_id: UUID, store: Database = Depends(database)):
     with store.transaction() as cur:
         cur.execute("""
-            UPDATE document SET status = 'parse_pending', error = NULL
+            UPDATE document SET status = 'parse_pending', error = NULL, process_report = NULL
             WHERE id = %s AND status = 'failed'
         """, (str(document_id),))
         if not cur.rowcount:
@@ -613,6 +636,7 @@ def vectorize_document(document_id: UUID, request: Request, store: Database = De
 def markdown_blocks(text: str, filename: str):
     title = Path(filename).stem
     section = "正文"
+    headings = {}
     buffer = []
     fence = None
     for line in text.splitlines():
@@ -630,11 +654,24 @@ def markdown_blocks(text: str, filename: str):
                 yield title, section, "\n".join(buffer).strip()
                 buffer.clear()
             if heading:
-                label = re.sub(r"\s+#+$", "", heading[2])
-                if len(heading[1]) == 1:
-                    title, section = label, "正文"
+                level = len(heading[1])
+                label, urls = extract_images(re.sub(r"\s+#+$", "", heading[2]))
+                label = label.strip()
+                image_section = "正文"
+                if label:
+                    headings = {depth: name for depth, name in headings.items() if depth < level}
+                    if level == 1:
+                        title, section = label, "正文"
+                    else:
+                        section = label
+                        headings[level] = label
+                    image_section = section
                 else:
-                    section = label
+                    image_section = next(
+                        (name for depth, name in reversed(headings.items()) if depth < level), "正文",
+                    )
+                if urls:
+                    yield title, image_section, " ".join(f"![](<{url}>)" for url in urls)
             if match:
                 fence = match[1]
                 buffer.append(line)
@@ -717,12 +754,15 @@ def split_excerpt(excerpt: str, boundaries: tuple[re.Pattern[str], ...]) -> Iter
         yield buffer
 
 
-def parse_markdown(text: str, filename: str) -> tuple[list[tuple[str, str, str]], list[ImageReference]]:
+def parse_markdown(text: str, filename: str, metrics: dict | None = None) -> tuple[list[tuple[str, str, str]], list[ImageReference]]:
     blocks = []
     images = {}
     for title, section, excerpt in markdown_blocks(text, filename):
         cleaned, urls = extract_images(excerpt)
         blocks.append((title, section, cleaned))
+        if metrics is not None:
+            metrics["text_characters"] += len(cleaned.strip())
+            metrics["image_references"] += len(urls)
         for url in urls:
             images.setdefault(url, ImageReference(url, title, section))
     return chunk_blocks(blocks, allow_empty=bool(images)), list(images.values())
@@ -738,9 +778,9 @@ def read_markdown(source: Path | bytes) -> str:
         raise ParseError("无法读取文档原件。") from None
 
 
-def parse_document(source: Path | bytes, doc: dict) -> tuple[list[tuple[str, str, str]], list[ImageReference]]:
+def parse_document(source: Path | bytes, doc: dict, metrics: dict | None = None) -> tuple[list[tuple[str, str, str]], list[ImageReference]]:
     if doc["file_type"] == "md":
-        return parse_markdown(read_markdown(source), doc["filename"])
+        return parse_markdown(read_markdown(source), doc["filename"], metrics)
     try:
         if isinstance(source, bytes):
             with BytesIO(source) as stream:
@@ -759,14 +799,16 @@ def replace_document_chunks(cur, document_id: str, prefix: str, chunks: list[tup
           for ordinal, (title, section, excerpt) in enumerate(chunks, 1)])
 
 
-def claim_document(store: Database) -> dict | None:
+def claim_document(store: Database, timeout: int) -> dict | None:
     lease = str(uuid4())
     with store.transaction() as cur:
         cur.execute("""
-            UPDATE document SET status = 'failed', error = %s, lease_token = NULL, lease_until = NULL
+            UPDATE document SET status = 'failed', error = %s, lease_token = NULL, lease_until = NULL,
+              process_report = JSON_SET(COALESCE(process_report, JSON_OBJECT()), '$.status', 'failed',
+                '$.message', %s, '$.finished_at', DATE_FORMAT(UTC_TIMESTAMP(6), '%%Y-%%m-%%dT%%H:%%i:%%s.%%fZ'))
             WHERE status IN ('processing', 'image_processing', 'edit_processing', 'parse_processing')
               AND lease_until <= UTC_TIMESTAMP(6)
-        """, (DOCUMENT_TIMEOUT_MESSAGE,))
+        """, (DOCUMENT_TIMEOUT_MESSAGE, DOCUMENT_TIMEOUT_MESSAGE))
         if cur.rowcount:
             invalidate_index(cur)
         cur.execute("""
@@ -781,7 +823,7 @@ def claim_document(store: Database) -> dict | None:
         cur.execute("""
             UPDATE document SET status = 'parse_processing', lease_token = %s,
               lease_until = UTC_TIMESTAMP(6) + INTERVAL %s SECOND WHERE id = %s
-        """, (lease, DOCUMENT_TIMEOUT_SECONDS, doc["id"]))
+        """, (lease, timeout, doc["id"]))
         return {**doc, "lease": lease}
 
 
@@ -797,9 +839,14 @@ def original_source(store: Database, directory: Path | None, doc: dict) -> Path 
 
 
 def parse_document_version(store: Database, directory: Path | None, doc: dict):
+    metrics = {"text_characters": 0, "image_references": 0}
     if doc["markdown_published"] is not None:
-        return parse_markdown(doc["markdown_published"], doc["filename"])
-    return parse_document(original_source(store, directory, doc), doc)
+        chunks, refs = parse_markdown(doc["markdown_published"], doc["filename"], metrics)
+    else:
+        chunks, refs = parse_document(original_source(store, directory, doc), doc, metrics)
+    if doc["file_type"] != "md":
+        metrics["text_characters"] = sum(len(chunk[2]) for chunk in chunks)
+    return chunks, refs, metrics
 
 
 def check_parse_lease(store: Database, doc: dict):
@@ -812,18 +859,47 @@ def check_parse_lease(store: Database, doc: dict):
             raise DocumentDeadlineExceeded
 
 
-def image_chunks(images: list[tuple[ImageReference, ImageEvidence]]) -> list[tuple[str, str, str]]:
-    return [
-        (ref.title, img.description.title if ref.section == "正文" else f"{ref.section} · {img.description.title}",
-         img.description.description)
-        for ref, img in images
-    ]
+def image_chunk(outcome: ImageOutcome) -> tuple[str, str, str]:
+    ref, description = outcome.ref, outcome.image.description
+    section = description.title if ref.section == "正文" else f"{ref.section} · {description.title}"
+    return ref.title, section[:500], description.description
+
+
+def document_evidence(doc: dict, chunk: tuple[str, str, str], ordinal: int) -> Evidence:
+    title, section, excerpt = chunk
+    return Evidence(f"{doc['id']}:{doc['lease']}:{ordinal}", title, section, excerpt, doc["id"],
+                    doc["kind"], doc["project_name"], vector_requested=True)
+
+
+async def vectorize_images(vector: VectorSearch, doc: dict, images: list[ImageOutcome], text_count: int,
+                           deadline: float) -> tuple[list[ImageOutcome], list[tuple[str, str, bytes]]]:
+    async def write(outcome):
+        evidence = document_evidence(doc, image_chunk(outcome), text_count + outcome.number)
+        try:
+            return outcome, await vector.prepare_document([evidence], doc["lease"])
+        except VECTOR_FAILURES:
+            return ImageOutcome(outcome.number, outcome.ref, "failed", "图片向量生成或写入失败。",
+                                stage="vector"), []
+
+    results, cache = [], []
+    for start in range(0, len(images), SYNC_BATCH):
+        try:
+            async with asyncio.timeout_at(deadline):
+                batch = await asyncio.gather(*(write(item) for item in images[start:start + SYNC_BATCH]))
+        except TimeoutError:
+            results.extend(ImageOutcome(item.number, item.ref, "skipped", "图片向量化时间预算已用完。",
+                                        stage="vector") for item in images[start:])
+            break
+        for item, records in batch:
+            results.append(item)
+            cache.extend(records)
+    return results, cache
 
 
 def finish_document(
     store: Database, doc: dict, chunks: list[tuple[str, str, str]],
-    images: list[tuple[ImageReference, ImageEvidence]], status: str, message: str | None,
-    cache: list[tuple[str, str, bytes]] | None = None,
+    images: list[ImageOutcome], status: str, message: str | None,
+    cache: list[tuple[str, str, bytes]] | None = None, report: ProcessingReport | None = None,
 ):
     with store.transaction() as cur:
         cur.execute("""
@@ -832,83 +908,137 @@ def finish_document(
         current = cur.fetchone()
         if not current or current["lease_token"] != doc["lease"]:
             return
-        if current["expired"]:
-            status, message = "failed", DOCUMENT_TIMEOUT_MESSAGE
+        if current["expired"] and status == "ready":
+            raise DocumentDeadlineExceeded
         if status == "ready":
             prefix = f"{doc['id']}:{doc['lease']}"
-            replace_document_chunks(cur, doc["id"], prefix, [*chunks, *image_chunks(images)])
-            for ordinal, (_, img) in enumerate(images, len(chunks) + 1):
+            replace_document_chunks(cur, doc["id"], prefix, chunks)
+            for item in images:
+                ordinal = len(chunks) + item.number
+                evidence_id = f"{prefix}:{ordinal}"
+                cur.execute("""
+                    INSERT INTO evidence_chunks (id, title, section, excerpt, document_id, ordinal)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                """, (evidence_id, *image_chunk(item), doc["id"], ordinal))
                 cur.execute("""
                     INSERT INTO evidence_image (id, evidence_id, media_type, content) VALUES (%s, %s, %s, %s)
-                """, (str(uuid4()), f"{prefix}:{ordinal}", img.media_type, img.content))
+                """, (str(uuid4()), evidence_id, item.image.media_type, item.image.path.read_bytes()))
             if cache:
                 cur.executemany("INSERT INTO evidence_vector (evidence_id, point_id, content) VALUES (%s, %s, %s)", cache)
+        if report is not None:
+            report.data["storage"]["mysql"] = status == "ready"
+            report.finish("warning" if status == "ready" and message else status, message)
         invalidate_index(cur)
         cur.execute("""
             UPDATE document SET status = %s, error = %s, vector_requested = vector_requested OR %s,
-              lease_token = NULL, lease_until = NULL WHERE id = %s
+              process_report = %s, lease_token = NULL, lease_until = NULL WHERE id = %s
             AND (%s <> 'ready' OR lease_until > UTC_TIMESTAMP(6))
-        """, (status, message, bool(cache), doc["id"], status))
+        """, (status, message, bool(cache), report.encode() if report else None, doc["id"], status))
         if not cur.rowcount:
             raise DocumentDeadlineExceeded
 
 
 async def process_one(
     store: Database, directory: Path | None, image_reader: ImageReader, vector: VectorSearch | None = None,
+    settings: ProcessingSettings = ProcessingSettings(),
 ) -> bool:
-    doc = await run_in_threadpool(claim_document, store)
+    doc = await run_in_threadpool(claim_document, store, settings.document_timeout)
     if not doc:
         return False
-    stage = "读取和切片"
-    try:
-        async with asyncio.timeout(DOCUMENT_TIMEOUT_SECONDS):
-            chunks, refs = await asyncio.to_thread(parse_document_version, store, directory, doc)
-            images = []
-            warning = None
-            if doc["analyze_images"] and refs:
-                stage = "图片识别"
-                for ref in refs:
-                    try:
-                        images.append((ref, await image_reader.read(ref.url)))
-                    except ImageInputError:
-                        continue
-                skipped = len(refs) - len(images)
-                if skipped:
-                    warning = f"{skipped} 张图片未生成可检索说明，链接或图片格式不受支持。"
-            if not chunks and not images:
-                raise ParseError(warning or "文档中没有可检索的正文或图片说明。")
+    report = ProcessingReport()
 
-            cache = None
-            if doc["kind"] != "resume":
-                stage = "向量解析和入库"
-                if vector is None:
+    async def checkpoint():
+        await run_in_threadpool(save_checkpoint, store, doc, report)
+
+    async def image_progress(outcomes):
+        if report.image_checkpoint_due(len(outcomes)):
+            report.images(outcomes)
+            await checkpoint()
+
+    async def vector_progress(count):
+        report.data["vectors"]["text"] = count
+        if count == report.data["text_chunks"] or report.image_checkpoint_due(count + report.data["image_total"]):
+            await checkpoint()
+
+    async def fail(message):
+        await run_in_threadpool(finish_document, store, doc, [], [], "failed", message, report=report)
+
+    stage = "读取和切片"
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.document_timeout
+    # Give the required vector writes and final MySQL transaction time to complete.
+    reserve = min(60, settings.document_timeout / 4)
+    try:
+        with ExitStack() as resources:
+            async with asyncio.timeout_at(deadline):
+                await checkpoint()
+                chunks, refs, metrics = await asyncio.to_thread(parse_document_version, store, directory, doc)
+                report.data.update(metrics, text_chunks=len(chunks), image_total=len(refs))
+                report.images([])
+                await checkpoint()
+                outcomes = []
+                if doc["kind"] != "resume" and vector is None:
                     raise ParseError("当前后端的向量服务未配置，请配置后重试。")
-                await run_in_threadpool(check_parse_lease, store, doc)
-                evidence = [
-                    Evidence(f"{doc['id']}:{doc['lease']}:{ordinal}", title, section, excerpt, doc["id"],
-                             doc["kind"], doc["project_name"], vector_requested=True)
-                    for ordinal, (title, section, excerpt) in enumerate([*chunks, *image_chunks(images)], 1)
-                ]
-                cache = await vector.prepare_document(evidence, doc["lease"])
-        stage = "保存解析结果"
-        await run_in_threadpool(finish_document, store, doc, chunks, images, "ready", warning, cache)
+                if doc["analyze_images"] and refs:
+                    stage = "图片识别"
+                    report.enter("images")
+                    await checkpoint()
+                    image_deadline = min(loop.time() + settings.image_budget, deadline - reserve)
+                    spool = resources.enter_context(TemporaryDirectory(prefix=SPOOL_PREFIX, dir=SPOOL_ROOT))
+                    outcomes = await read_document_images(image_reader, refs, Path(spool), settings, image_deadline, image_progress)
+                    report.images(outcomes)
+
+                successes = [item for item in outcomes if item.image is not None]
+                cache = []
+                if doc["kind"] != "resume":
+                    stage = "向量解析和入库"
+                    report.enter("vectors")
+                    report.data["vectors"]["target"] = len(chunks) + len(successes)
+                    report.data["storage"]["qdrant"] = False
+                    await checkpoint()
+                    await run_in_threadpool(check_parse_lease, store, doc)
+                    if chunks:
+                        evidence = [document_evidence(doc, chunk, ordinal)
+                                    for ordinal, chunk in enumerate(chunks, 1)]
+                        cache = await vector.prepare_document(evidence, doc["lease"], vector_progress)
+                    if successes:
+                        attempts, image_cache = await vectorize_images(
+                            vector, doc, successes, len(chunks), deadline - min(15, reserve),
+                        )
+                        result_by_number = {item.number: item for item in attempts}
+                        outcomes = [result_by_number.get(item.number, item) for item in outcomes]
+                        successes = [item for item in attempts if item.image is not None]
+                        cache.extend(image_cache)
+                        report.data["vectors"]["image"] = len(image_cache)
+                        report.images(outcomes)
+
+                if not chunks and not successes:
+                    raise ParseError("文档中没有可检索的正文或成功入库的图片说明。")
+                skipped = len(outcomes) - len(successes)
+                warning = f"{skipped} 张图片未生成可检索说明，请查看处理报告。" if skipped else None
+                if vector is not None and cache:
+                    report.data["storage"]["qdrant"] = True
+                report.enter("storage")
+                await checkpoint()
+            stage = "保存解析结果"
+            await run_in_threadpool(finish_document, store, doc, chunks, successes, "ready", warning, cache, report)
     except asyncio.CancelledError:
-        await run_in_threadpool(finish_document, store, doc, [], [], "failed", "解析因服务停止中断，请重试。")
+        await fail("解析因服务停止中断，请重试。")
         raise
     except (TimeoutError, DocumentDeadlineExceeded):
-        await run_in_threadpool(finish_document, store, doc, [], [], "failed", DOCUMENT_TIMEOUT_MESSAGE)
+        await fail(DOCUMENT_TIMEOUT_MESSAGE)
     except ParseError as exc:
-        await run_in_threadpool(finish_document, store, doc, [], [], "failed", str(exc))
+        await fail(str(exc))
     except (ModelError, *VECTOR_FAILURES, MySQLError) as exc:
         logger.warning("Document parsing failed for %s at %s (%s)", doc["id"], stage, type(exc).__name__)
-        await run_in_threadpool(finish_document, store, doc, [], [], "failed", f"{stage}失败，请查看服务配置后重试。")
+        await fail(f"{stage}失败，请查看服务配置后重试。")
     except Exception:
         logger.exception("Unexpected document parsing error for %s at %s", doc["id"], stage)
-        await run_in_threadpool(finish_document, store, doc, [], [], "failed", f"{stage}失败，请重试。")
+        await fail(f"{stage}失败，请重试。")
     return True
 
 
-def claim_vectorization(store: Database) -> dict | None:
+def claim_vectorization(store: Database, timeout: int) -> dict | None:
     with store.transaction() as cur:
         cur.execute("""
             UPDATE document SET vector_status = 'failed', vector_error = %s, lease_token = NULL, lease_until = NULL
@@ -926,7 +1056,7 @@ def claim_vectorization(store: Database) -> dict | None:
         cur.execute("""
             UPDATE document SET vector_status = 'processing', lease_token = %s,
                    lease_until = UTC_TIMESTAMP(6) + INTERVAL %s SECOND WHERE id = %s
-        """, (lease, DOCUMENT_TIMEOUT_SECONDS, doc["id"]))
+        """, (lease, timeout, doc["id"]))
         return {**doc, "lease": lease}
 
 
@@ -968,13 +1098,13 @@ def finish_vectorization(store: Database, doc: dict, cache: list[tuple[str, str,
         """, ("failed" if error else status, error, bool(cache), doc["id"]))
 
 
-async def process_vectorization(store: Database, vector: VectorSearch) -> bool:
-    doc = await run_in_threadpool(claim_vectorization, store)
+async def process_vectorization(store: Database, vector: VectorSearch, timeout: int) -> bool:
+    doc = await run_in_threadpool(claim_vectorization, store, timeout)
     if not doc:
         return False
     cache, error = [], None
     try:
-        async with asyncio.timeout(DOCUMENT_TIMEOUT_SECONDS):
+        async with asyncio.timeout(timeout):
             evidence = await run_in_threadpool(vectorization_evidence, store, doc)
             if evidence:
                 cache = await vector.prepare_document(evidence, doc["lease"])
@@ -993,14 +1123,14 @@ async def process_vectorization(store: Database, vector: VectorSearch) -> bool:
 
 
 async def document_worker(store: Database, directory: Path | None, stop: asyncio.Event, image_reader: ImageReader,
-                          vector: VectorSearch | None = None):
+                          vector: VectorSearch | None = None, settings: ProcessingSettings = ProcessingSettings()):
     while not stop.is_set():
         try:
             if directory is not None:
                 await run_in_threadpool(cleanup_deleted_document, store, directory)
-            if await process_one(store, directory, image_reader, vector):
+            if await process_one(store, directory, image_reader, vector, settings):
                 continue
-            if vector is not None and await process_vectorization(store, vector):
+            if vector is not None and await process_vectorization(store, vector, settings.document_timeout):
                 continue
         except MySQLError as exc:
             logger.warning("Document queue database error %s", exc.args[0])

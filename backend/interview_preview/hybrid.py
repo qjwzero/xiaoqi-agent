@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from math import isfinite
 from struct import iter_unpack, pack
@@ -175,18 +176,25 @@ class VectorSearch:
 
     async def prepare_document(
         self, items: list[Evidence], lease: str,
+        on_progress: Callable[[int], Awaitable[None]] | None = None,
     ) -> list[tuple[str, str, bytes]]:
         create = await self.qdrant("GET", missing_ok=True) is None
         cache = []
         for start in range(0, len(items), SYNC_BATCH):
             batch = items[start:start + SYNC_BATCH]
-            vectors = await asyncio.gather(*(self.embed(self.text(item)) for item in batch))
+            results = await asyncio.gather(*(self.embed(self.text(item)) for item in batch), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            vectors = results
             await self.upsert(batch, vectors, lease=lease, create=create)
             create = False
             cache.extend(
                 (item.id, self.point_id(item), pack(f"<{len(vector)}f", *vector))
                 for item, vector in zip(batch, vectors, strict=True)
             )
+            if on_progress is not None:
+                await on_progress(len(cache))
         return cache
 
     async def sync(self, library: LibraryIndex) -> tuple[int, bool]:

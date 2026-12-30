@@ -23,6 +23,7 @@ from .agent import ConversationAgent
 from .database import Database
 from .document_images import ImageReader, router as image_router
 from .hybrid import VectorSearch, VectorSettings, recall, vector_worker
+from .processing import ProcessingSettings, clean_image_spool
 from .retrieval import SOURCE_DIR, LibraryIndex, answer, assess_evidence, compose_answer
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ def create_app(
     image_transport: httpx.AsyncBaseTransport | None = None, vector_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
+    library_workers_enabled = os.getenv("LIBRARY_WORKERS_ENABLED", "true").strip().lower() != "false"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -74,17 +76,18 @@ def create_app(
                     app.state.vector_search = VectorSearch(vector_settings, vector_http)
                 app.state.agent = ConversationAgent(app.state.model, app.state.library_index, app.state.vector_search)
                 app.state.guest_secret = await run_in_threadpool(guest.load_secret, store)
-                image_reader = ImageReader(image_http, app.state.model)
-                workers.extend((
-                    asyncio.create_task(library.document_worker(
-                        store, app.state.document_dir, stop, image_reader, app.state.vector_search,
-                    )),
-                    asyncio.create_task(guest.expiration_worker(store, stop)),
-                ))
-                if app.state.vector_search is not None:
-                    workers.append(asyncio.create_task(
-                        vector_worker(app.state.vector_search, app.state.library_index, stop),
-                    ))
+                if library_workers_enabled:
+                    processing = ProcessingSettings.from_env()
+                    await run_in_threadpool(clean_image_spool)
+                    image_reader = ImageReader(image_http, app.state.model)
+                    workers.append(asyncio.create_task(library.document_worker(
+                        store, app.state.document_dir, stop, image_reader, app.state.vector_search, processing,
+                    )))
+                    if app.state.vector_search is not None:
+                        workers.append(asyncio.create_task(
+                            vector_worker(app.state.vector_search, app.state.library_index, stop),
+                        ))
+                workers.append(asyncio.create_task(guest.expiration_worker(store, stop)))
             try:
                 yield
             finally:
@@ -113,6 +116,8 @@ def create_app(
             allowed = (os.getenv("PUBLIC_BASE_URL") or f"{request.url.scheme}://{request.url.netloc}").rstrip("/")
             if (origin and origin != allowed) or request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"detail": "请求来源无效。"}, status_code=403)
+            if not library_workers_enabled and request.url.path.split("/")[2] in ("documents", "folders"):
+                return JSONResponse({"detail": "当前实例的资料处理已暂停。"}, status_code=503)
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"

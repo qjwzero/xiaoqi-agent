@@ -278,6 +278,20 @@ def migrate_manual_vectorization(cur) -> bool:
     return True
 
 
+def migrate_processing_report(cur) -> bool:
+    cur.execute("SELECT version FROM schema_migrations WHERE version = 14")
+    if cur.fetchone():
+        return False
+    cur.execute("""
+        SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'document' AND COLUMN_NAME = 'process_report'
+    """)
+    if not cur.fetchone():
+        cur.execute("ALTER TABLE document ADD COLUMN process_report JSON NULL")
+    cur.execute("INSERT INTO schema_migrations (version) VALUES (14)")
+    return True
+
+
 def migrate(database: Database, initial_password: str | None) -> bool:
     with database.transaction() as cur:
         cur.execute("SELECT GET_LOCK(CONCAT('interview_migrate_', MD5(DATABASE())), 15) AS acquired")
@@ -298,9 +312,10 @@ def migrate(database: Database, initial_password: str | None) -> bool:
             updated_delete_name = migrate_document_delete_name(cur)
             updated_processing = migrate_document_processing(cur)
             updated_vectorization = migrate_manual_vectorization(cur)
+            updated_report = migrate_processing_report(cur)
             return any((updated_folders, updated_accounts, updated_library, updated_guest_quota,
                         updated_storage, updated_images, updated_delete_permission, updated_sample_types,
-                        updated_delete_name, updated_processing, updated_vectorization))
+                        updated_delete_name, updated_processing, updated_vectorization, updated_report))
         if not initial_password or not 12 <= len(initial_password) <= 128:
             raise RuntimeError("首次迁移请配置 12–128 个字符的 ADMIN_BOOTSTRAP_PASSWORD。")
         cur.execute("""
@@ -355,6 +370,7 @@ def migrate(database: Database, initial_password: str | None) -> bool:
         migrate_document_delete_name(cur)
         migrate_document_processing(cur)
         migrate_manual_vectorization(cur)
+        migrate_processing_report(cur)
     return True
 
 

@@ -25,6 +25,7 @@ from interview_preview.document_images import extract_images
 from interview_preview.guest import GUEST_COOKIE
 from interview_preview.library import CHUNK_SIZE, MAX_MARKDOWN_BYTES, parse_markdown
 from interview_preview.main import create_app
+from pymysql import OperationalError
 from interview_preview.migrate import migrate
 from interview_preview.resume import compose_resume
 from interview_preview.retrieval import Evidence, load_samples
@@ -147,6 +148,27 @@ def provider_mock():
     return httpx.MockTransport(respond)
 
 
+VECTOR_ENV = {"QDRANT_URL": "http://qdrant:6333", "QDRANT_COLLECTION": "architecture_test",
+              "QDRANT_API_KEY": "test-qdrant", "DASHSCOPE_API_KEY": "test-embedding"}
+
+
+def fixture_app(settings, transport, **options):
+    def vector_provider(request):
+        path = request.url.path
+        if "multimodal-embedding" in path:
+            return httpx.Response(200, json={"output": {"embeddings": [{"embedding": [0.25, 0.75]}]}})
+        if path.endswith("/points"):
+            return httpx.Response(200, json={"result": {"status": "completed"}})
+        if path.endswith("/search"):
+            return httpx.Response(200, json={"result": []})
+        if path.endswith("/scroll"):
+            return httpx.Response(200, json={"result": {"points": [], "next_page_offset": None}})
+        return httpx.Response(200, json={"result": {"payload_schema": {"document_id": {}}}})
+
+    options.setdefault("vector_transport", httpx.MockTransport(vector_provider))
+    return create_app(settings, transport, **options)
+
+
 def wait_document(client, folder, document, expected, *, field="status"):
     for _ in range(25):
         rows = checked(client.get("/api/documents", params={"folder_id": folder} if folder else None))
@@ -184,6 +206,7 @@ def check_publication(client):
     assert not found("originalnotealpha")
     assert checked(client.get(path))["body"] == original
     published = update(original, draft["revision"], publish=True)
+    wait_document(client, child, document["id"], "ready")
     assert found("originalnotealpha")
     library_index = client.app.state.library_index
     old_candidates = library_index.current().search("originalnotealpha")
@@ -196,6 +219,7 @@ def check_publication(client):
     update("Stale edit", published["revision"], status=409)
     assert checked(client.get(path))["body"] == replacement
     update(replacement, new_draft["revision"], publish=True)
+    wait_document(client, child, document["id"], "ready")
     assert not found("originalnotealpha") and found("replacementnotebeta")
     assert not library_index.visible(old_candidates)
 
@@ -231,6 +255,7 @@ def check_publication(client):
     assert found("inheritedexample") and not found("editeduploadprobe")
     checked(client.put(incoming_path, json={**upload_edit, "publish": True}), 409)
     checked(client.put(incoming_path, json={**upload_edit, "revision": saved["revision"], "publish": True}))
+    wait_document(client, child, incoming, "ready")
     assert not found("inheritedexample") and found("editeduploadprobe")
     assert (client.app.state.document_dir / incoming).read_bytes() == uploaded_original
     assert wait_document(client, child, incoming, "ready")["visibility"] == "inherit"
@@ -243,6 +268,7 @@ def check_publication(client):
     checked(client.put(f"/api/documents/{project['id']}/markdown", json={
         "body": "fulfillmentprobe = 987654", "revision": 0, "publish": True,
     }))
+    wait_document(client, isolated, project["id"], "ready")
     project_evidence = library_index.current().search("fulfillmentprobe", "project", "履约服务")
     assert project_evidence[0].document_id == project["id"]
     return public_folder, child, isolated, document["id"]
@@ -254,9 +280,10 @@ def check_guest(admin, settings):
     checked(admin.put(f"/api/documents/{source}/markdown", json={
         "body": "guestfailureprobe = 987654", "revision": 0, "publish": True,
     }))
+    wait_document(admin, None, source, "ready")
     first = {"question": "guestfailureprobe", "request_id": str(uuid4())}
     empty = {"question": "nosuchguestfixture", "request_id": str(uuid4())}
-    with TestClient(create_app(settings, provider_mock())) as visitor:
+    with TestClient(fixture_app(settings, provider_mock())) as visitor:
         checked(visitor.post("/api/guest/ask", json=first), 409)
         response = visitor.get("/api/guest/quota")
         assert checked(response) == {"remaining": 3, "exhausted": False}
@@ -279,7 +306,7 @@ def check_guest(admin, settings):
         second = checked(visitor.post("/api/guest/ask", json=empty))
         assert second["answer"]["status"] == "insufficient_evidence" and second["remaining"] == 1
 
-    with TestClient(create_app(settings, provider_mock())) as reopened:
+    with TestClient(fixture_app(settings, provider_mock())) as reopened:
         reopened.cookies.set(GUEST_COOKIE, guest_token)
         assert checked(reopened.get("/api/guest/quota")) == {"remaining": 1, "exhausted": False}
         trials = [{"question": "anotherguestfixture", "request_id": str(uuid4())} for _ in range(5)]
@@ -305,6 +332,7 @@ def check_markdown_answers(client, session):
         checked(client.put(f"/api/documents/{created['id']}/markdown", json={
             "body": body, "revision": 0, "publish": True,
         }))
+        wait_document(client, None, created["id"], "ready")
         return created["id"]
 
     def ask():
@@ -337,7 +365,7 @@ def check_markdown_answers(client, session):
 
 
 def check_shared_uploads(db, settings, password):
-    async def idle_worker(_store, _directory, stop, _images, _vector):
+    async def idle_worker(_store, _directory, stop, _images, _vector, _settings):
         await stop.wait()
 
     markdown = b"\xef\xbb\xbf# Shared note\n\nShared content."
@@ -349,7 +377,7 @@ def check_shared_uploads(db, settings, password):
     uploads = {}
     with patch.dict(os.environ, {"DOCUMENT_STORAGE_BACKEND": "mysql"}):
         with patch("interview_preview.library.document_worker", idle_worker):
-            with TestClient(create_app(settings, provider_mock())) as uploader:
+            with TestClient(fixture_app(settings, provider_mock())) as uploader:
                 checked(uploader.post("/api/auth/login", json={"username": "admin", "password": password}))
                 for name, content in files.items():
                     upload = checked(uploader.post("/api/documents", files={"file": (name, content)}), 202)
@@ -358,7 +386,7 @@ def check_shared_uploads(db, settings, password):
             for name, document in uploads.items():
                 cur.execute("SELECT content FROM document_original WHERE document_id = %s", (document,))
                 assert cur.fetchone()["content"] == files[name]
-        with TestClient(create_app(settings, provider_mock())) as parser:
+        with TestClient(fixture_app(settings, provider_mock())) as parser:
             checked(parser.post("/api/auth/login", json={"username": "admin", "password": password}))
             for document in uploads.values():
                 wait_document(parser, "", document, "ready")
@@ -427,15 +455,21 @@ def check_async_hybrid_upload(db, settings, password):
             embedding_started = True
             while not release:
                 await asyncio.sleep(0.02)
-            return httpx.Response(200, json={"output": {"embeddings": [{"embedding": [0.25, 0.75]}]}})
+            values = [-0.25, 0.75] if "qdrantfailureprobe" in text else [0.25, 0.75]
+            return httpx.Response(200, json={"output": {"embeddings": [{"embedding": values}]}})
         if path == "/collections/async_test":
             if request.method == "GET" and not created:
                 return httpx.Response(404)
             created = True
+            return httpx.Response(200, json={"result": {"payload_schema": {"document_id": {}}}})
         elif path.endswith("/scroll"):
             return httpx.Response(200, json={"result": {"points": list(points.values()), "next_page_offset": None}})
         elif path.endswith("/points"):
-            points.update({item["id"]: item for item in json.loads(request.content)["points"]})
+            batch = json.loads(request.content)["points"]
+            if any(item["vector"][0] < 0 for item in batch):
+                return httpx.Response(503)
+            points.update({item["id"]: item for item in batch})
+            return httpx.Response(200, json={"result": {"status": "completed"}})
         elif path.endswith("/delete"):
             for point_id in json.loads(request.content)["points"]:
                 points.pop(point_id, None)
@@ -443,11 +477,10 @@ def check_async_hybrid_upload(db, settings, password):
             raise AssertionError(path)
         return httpx.Response(200, json={"result": True})
 
-    env = {"QDRANT_URL": "http://qdrant:6333",
-           "QDRANT_COLLECTION": "async_test", "QDRANT_API_KEY": "test-qdrant", "DASHSCOPE_API_KEY": "test-embedding"}
+    env = {**VECTOR_ENV, "QDRANT_COLLECTION": "async_test", "DOCUMENT_TIMEOUT_SECONDS": "3"}
     with (
         patch.dict(os.environ, env),
-        TestClient(create_app(settings, provider_mock(), vector_transport=httpx.MockTransport(vector_provider))) as client,
+        TestClient(fixture_app(settings, provider_mock(), vector_transport=httpx.MockTransport(vector_provider))) as client,
     ):
         checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
         folder = checked(client.post("/api/folders", json={"name": "异步解析"}), 201)["id"]
@@ -461,7 +494,7 @@ def check_async_hybrid_upload(db, settings, password):
 
         document = upload("hybriduploadprobe = 987654")
         wait_document(client, folder, document, "processing")
-        assert not points
+        assert all(point["payload"]["document_id"] != document for point in points.values())
         with db.transaction() as cur:
             cur.execute("SELECT status FROM document WHERE id = %s", (document,))
             assert cur.fetchone()["status"] == "parse_processing"
@@ -469,7 +502,8 @@ def check_async_hybrid_upload(db, settings, password):
             assert cur.fetchone()["total"] == 0
         release = True
         wait_document(client, folder, document, "ready")
-        assert embedding_started and len(points) == 1
+        assert embedding_started
+        assert sum(point["payload"]["document_id"] == document for point in points.values()) == 1
         with db.transaction() as cur:
             cur.execute("""
                 SELECT COUNT(*) AS total FROM evidence_vector v JOIN evidence_chunks e ON v.evidence_id = e.id
@@ -478,9 +512,29 @@ def check_async_hybrid_upload(db, settings, password):
             assert cur.fetchone()["total"] == 1
         failed = upload("embeddingfailureprobe")
         assert "向量解析" in wait_document(client, folder, failed, "failed")["error"]
-        with patch("interview_preview.library.DOCUMENT_TIMEOUT_SECONDS", 1):
-            delayed = upload("embeddingtimeoutprobe")
-            assert "30 分钟" in wait_document(client, folder, delayed, "failed")["error"]
+        qdrant_failed = upload("qdrantfailureprobe")
+        assert "向量解析" in wait_document(client, folder, qdrant_failed, "failed")["error"]
+        delayed = upload("embeddingtimeoutprobe")
+        assert "期限" in wait_document(client, folder, delayed, "failed")["error"]
+
+        from interview_preview.library import finish_document
+
+        def fail_commit(store, doc, chunks, images, status, *args, **kwargs):
+            if status == "ready":
+                raise OperationalError(1205, "simulated commit failure")
+            return finish_document(store, doc, chunks, images, status, *args, **kwargs)
+
+        with patch("interview_preview.library.finish_document", fail_commit):
+            mysql_failed = upload("mysqlcommitprobe")
+            wait_document(client, folder, mysql_failed, "failed")
+        for _ in range(32):
+            if all(point["payload"]["document_id"] != mysql_failed for point in points.values()):
+                break
+            time.sleep(0.25)
+        assert all(point["payload"]["document_id"] != mysql_failed for point in points.values())
+        failed_report = checked(client.get(f"/api/documents/{mysql_failed}/report"))["report"]
+        assert failed_report["status"] == "failed"
+        assert failed_report["storage"] == {"mysql": False, "qdrant": True}
 
         legacy = str(uuid4())
         chunk_id = f"{legacy}:1"
@@ -532,16 +586,19 @@ def check_image_evidence(db, settings, password):
     hits = []
 
     def mock_cdn(request):
+        if request.url.path.endswith("/missing.png"):
+            return httpx.Response(404)
         assert str(request.url) == link
         hits.append(str(request.url))
         return httpx.Response(200, headers={"content-type": "image/png"}, content=TEST_PNG)
 
     with (
         patch.dict(os.environ, {"DOCUMENT_STORAGE_BACKEND": "mysql"}),
-        TestClient(create_app(settings, provider_mock(), image_transport=httpx.MockTransport(mock_cdn))) as client,
+        TestClient(fixture_app(settings, provider_mock(), image_transport=httpx.MockTransport(mock_cdn))) as client,
     ):
         checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
         body = f"{markup}\n\nvisionproof uncitedimageprobe 正文 = 987654。\n\n![其他图](https://example.test/blocked.png)"
+        body += "\n\n## ![](https://cdn.nlark.com/missing.png) 标题图"
         files = {"file": ("image-test.md", body.encode())}
         plain = checked(client.post("/api/documents", files={"file": ("plain.md", b"# Plain\n\nText only.")}), 202)["id"]
         wait_document(client, None, plain, "ready")
@@ -552,7 +609,12 @@ def check_image_evidence(db, settings, password):
 
         document = checked(client.post("/api/documents", files=files), 202)["id"]
         ready = wait_document(client, None, document, "ready")
-        assert hits == [link] and "1 张图片未生成" in ready["error"]
+        assert hits == [link] and "2 张图片未生成" in ready["error"]
+        report = checked(client.get(f"/api/documents/{document}/report"))["report"]
+        assert report["status"] == "warning" and report["image_references"] == 4
+        assert report["images"] == {"success": 1, "failed": 1, "skipped": 1, "pending": 0}
+        assert "404" in report["image_errors"][-1]["reason"]
+        assert report["storage"] == {"mysql": True, "qdrant": True}
         checked(client.patch(f"/api/documents/{document}/visibility", json={"visibility": "public"}))
         session = checked(client.post("/api/sessions"), 201)["id"]
         # Search for the recognized text, present only in the vision result.
@@ -624,7 +686,7 @@ def check_image_evidence(db, settings, password):
 
 def check_context_budget(db, settings, password):
     assert settings.context_input_budget == 629_145
-    with TestClient(create_app(settings, provider_mock())) as client:
+    with TestClient(fixture_app(settings, provider_mock())) as client:
         checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
         session = checked(client.post("/api/sessions"), 201)["id"]
         history = []
@@ -659,7 +721,7 @@ def check_context_budget(db, settings, password):
 
 
 def check_resume_overview(settings, password):
-    with TestClient(create_app(settings, provider_mock())) as client:
+    with TestClient(fixture_app(settings, provider_mock())) as client:
         checked(client.post("/api/auth/login", json={"username": "admin", "password": password}))
         session = checked(client.post("/api/sessions"), 201)["id"]
         endpoint = f"/api/sessions/{session}/messages"
@@ -681,6 +743,7 @@ def check_resume_overview(settings, password):
             checked(client.put(f"/api/documents/{document}/markdown", json={
                 "body": body, "revision": 0, "publish": True,
             }))
+            wait_document(client, folder, document, "ready")
             return document
 
         second = publish_note("已有文档", "general", "第二份公开简历中的项目经历。")
@@ -699,7 +762,7 @@ def check_resume_overview(settings, password):
         assert detail["result_status"] == "answered"
         assert {item["document_id"] for item in detail["sources"]} == {project}
 
-    with TestClient(create_app(settings, provider_mock())) as visitor:
+    with TestClient(fixture_app(settings, provider_mock())) as visitor:
         checked(visitor.get("/api/guest/quota"))
         result = checked(visitor.post("/api/guest/ask", json={
             "question": "能说说你参与过的几个项目吗？", "request_id": str(uuid4()),
@@ -783,7 +846,7 @@ def run():
         cur.execute("ALTER TABLE document DROP COLUMN analyze_images")
         cur.execute("DROP TABLE evidence_vector")
         cur.execute("ALTER TABLE document DROP INDEX document_vectorization, DROP COLUMN vector_status, DROP COLUMN vector_error")
-        cur.execute("ALTER TABLE document DROP COLUMN vector_requested")
+        cur.execute("ALTER TABLE document DROP COLUMN vector_requested, DROP COLUMN process_report")
         cur.execute("DELETE FROM schema_migrations WHERE version >= 3")
         cur.execute("UPDATE document SET file_type = 'legacy' WHERE file_type = 'md'")
         cur.execute("""
@@ -812,7 +875,7 @@ def run():
     with TemporaryDirectory() as storage:
         os.environ["DOCUMENT_STORAGE_BACKEND"] = "filesystem"
         os.environ["DOCUMENT_STORAGE_DIR"] = storage
-        with TestClient(create_app(settings, provider_mock())) as client:
+        with TestClient(fixture_app(settings, provider_mock())) as client:
             checked(client.get("/health"))
             checked(client.get("/api/folders"), 401)
             checked(client.get("/api/auth/me"), 401)
@@ -972,7 +1035,7 @@ def run():
             client.cookies.set(AUTH_COOKIE, interviewer_token)
             checked(client.get("/api/sessions"), 403)
 
-        with TestClient(create_app(settings, provider_mock())) as restarted:
+        with TestClient(fixture_app(settings, provider_mock())) as restarted:
             restarted.cookies.set(AUTH_COOKIE, candidate_token)
             assert len(checked(restarted.get(endpoint))["items"]) == 8
             assert [row["id"] for row in checked(restarted.get("/api/sessions"))["items"]] == [session]
@@ -1036,4 +1099,5 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    with patch.dict(os.environ, VECTOR_ENV):
+        run()
